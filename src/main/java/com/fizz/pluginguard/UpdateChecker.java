@@ -22,8 +22,8 @@ final class UpdateChecker {
 
     /** Latest version string (leading 'v' stripped), or null if it can't be determined. */
     static String latest(String url) {
-        if (url == null || url.isBlank()) {
-            return null;
+        if (!SecureUrl.https(url)) {
+            return null; // a plain-http answer could be forged by anyone on the path
         }
         try {
             HttpClient http = HttpClient.newBuilder()
@@ -41,7 +41,9 @@ final class UpdateChecker {
             if (tag == null) {
                 return null;
             }
-            return tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
+            tag = tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
+            // the text ends up in the console and in chat: only a plain version string is believed
+            return tag.matches("[0-9A-Za-z][0-9A-Za-z._+-]{0,31}") ? tag : null;
         } catch (Exception ex) {
             return null;
         }

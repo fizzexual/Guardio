@@ -63,7 +63,7 @@ with child‑classloader hosting and are therefore forked, with host `-Xmx`/GC f
 |---|-------|-----------|-----------|------|
 | L1 | **Integrity** | SHA‑256 of each artifact vs the path‑keyed trust‑store baseline | deterministic | O(bytes), hash‑cached |
 | L2 | **Signature (IOC)** | ZIP entry‑name fragments + ISO‑8859‑1 content‑byte scan of `.class` members (≤3 MiB/class, ≤10 reasons) | malware‑specific only | O(entries) |
-| L3 | **Threat‑intel feed** | membership test of artifact SHA‑256 against a remote, cached known‑malware hash set | **authoritative — overrides trust** | O(1) |
+| L3 | **Signed rule pack** | whole‑jar SHA‑256/SHA‑1 membership test against the cached, Ed25519‑signed rule pack (also feeds the L2 entry/file/content rules; see "Signed rule packs") | **authoritative — overrides trust** | O(1) |
 | L4 | **Heuristic (report‑only)** | constant‑pool token analysis: `MethodHandles.defineClass` ∧ `{URLClassLoader│URL.openStream}` ∧ `{Runtime.exec│ProcessBuilder}`; emits on ≥2 categories or the define‑class∧remote‑fetch dyad | advisory — **never auto‑quarantines** | O(bytes), plugins‑scope only |
 
 L2 signatures are deliberately constrained to strings/paths **absent from legitimate libraries** (verified
@@ -168,6 +168,24 @@ Place `guardio-v1.0.0.jar` in the server root; the real server jar in root or `g
 **Configuration:** `guardio/config.yml` (sectioned: `general · scanning · response · heal · threat-feed ·
 discord · signatures`), `guardio/messages.yml` (i18n), `guardio/guardio.properties` (launcher), `guardio/sources.yml`
 (provisioning overrides), `guardio/trusted/` (operator backups).
+
+**Signed rule packs.** New malware rules reach servers without a new jar: Guardio downloads
+`docs/rules/guardio-rules.txt` and its detached Ed25519 signature `guardio-rules.txt.sig` over https, keeps the
+last good copy in `guardio/rules/`, and takes a new pack only if the signature verifies against the key built
+into the jar and its `version:` is higher than the cached one. Rules: `entry:`, `file:`, `content:`, `sha256:`,
+`sha1:`. The launcher, the pre‑load agent and the plugin load the pack through the same code. `threat-feed.url`
+(or `threat-feed-url` in `guardio.properties`) blank = the official pack, `off` = never download. An unsigned
+remote list is not read; your own hashes go in `guardio/threat-feed.txt` (local file, never downloaded).
+Pack owner: `java -cp guardio.jar com.fizz.pluginguard.RulePackTool keygen <dir>` / `sign <privkey> <file>`.
+The key is built into the jar, so the owner of the private key is trusted by every server; if that key is lost
+or leaked a new jar with a new key has to be released.
+
+**Downloads.** The healer uses https only and installs a jar only if it matches a hash the source published
+(Modrinth) or one pinned in `sources.yml`, its `plugin.yml` name matches, and it passes the signature scan, the
+rule‑pack hash check and the heuristic scan. The server jar download is https only (optional
+`server-jar-sha256` in `guardio.properties`). The download endpoint takes `Authorization: Bearer <token>` only,
+locks an address out after 10 failed attempts a minute, and the Discord webhook must be https and cannot ping
+`@everyone`/`@here` or arbitrary roles.
 
 ---
 

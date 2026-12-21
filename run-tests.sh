@@ -4,6 +4,7 @@
 # Compiles every src/test/java/**/*Test.java and runs each one's main(<workdir>, <clean jars...>).
 # Paper's libraries/ folder is always passed as known-clean (false-alarm check). Exit code = number of failing tests.
 set -uo pipefail
+export MSYS_NO_PATHCONV=1   # Git Bash must not rewrite the ;-separated classpath (it dropped the Paper libraries)
 PAPER="${1:?usage: ./run-tests.sh <paper 26.3 server folder> [clean jars...]}"
 shift
 win() { cygpath -m "$1" 2>/dev/null || echo "$1"; }

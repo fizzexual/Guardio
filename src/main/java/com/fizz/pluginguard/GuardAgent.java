@@ -127,11 +127,11 @@ public final class GuardAgent {
             }
         }
         Vault vault = new Vault(guardFolder);
-        JarScanner scanner = new JarScanner(ENTRY_SIGS, CONTENT_SIGS);
+        ThreatFeed feed = ThreatFeed.load(guardFolder, prop(guardFolder, "threat-feed-url", ""));
+        JarScanner scanner = new JarScanner(ENTRY_SIGS, CONTENT_SIGS, feed.pack());
         List<String> whitelist = Whitelist.load(guardFolder);
         List<String> roots = readRoots(guardFolder);
         List<String> devPlugins = DevPlugins.parse(prop(guardFolder, "dev-plugins", ""));
-        ThreatFeed feed = ThreatFeed.loadOrFetch(new File(guardFolder, "threat-feed.txt"), null); // launcher-cached
         SigSet sigset = SigSet.load(guardFolder, "agent", scanner);
         Run r = new Run(serverRoot, guardFolder, vault, scanner, sigset, whitelist);
         List<File> jars = Roots.listJars(serverRoot, roots, guardFolder);
@@ -183,7 +183,7 @@ public final class GuardAgent {
     private static void guardJar(Run r, File jar, String rel, Roots.Tier tier, String sha, ThreatFeed feed,
                                  List<String> devPlugins, File guardFolder) throws IOException {
         Vault vault = r.vault;
-        if (feed.contains(sha)) {
+        if (feed.matches(jar, sha)) {
             // known-malware hash is authoritative - quarantine even if previously mapped/trusted
             found(r, jar, rel, tier, "known-malware hash (threat feed)");
             return;

@@ -67,8 +67,11 @@ heal:
   game-version: ""
 
 threat-feed:
-  # URL to a known-malware SHA-256 list (one hash per line; "#" comments). "" = disabled.
-  # Cached to guardio/threat-feed.txt; a hash match is authoritative and overrides trust.
+  # Signed rule pack: new malware rules and known-bad jar hashes without a new Guardio jar.
+  # "" = the official pack (https://raw.githubusercontent.com/fizzexual/Guardio/main/docs/rules/guardio-rules.txt),
+  # "off" = no download. Only an https:// URL whose pack carries a valid Ed25519 signature (<url>.sig) is
+  # accepted; a bad signature or a lower version keeps the cached copy in guardio/rules/.
+  # Hashes you collect yourself: one SHA-256 per line in guardio/threat-feed.txt (never downloaded).
   url: ""
 
 # ----------------------------------------------------------------------------
@@ -79,7 +82,7 @@ threat-feed:
 download-server:
   enabled: false
   port: 20010
-  token: ""                # REQUIRED to start — set a long random secret
+  token: ""                # REQUIRED to start — set a long random secret; send it as "Authorization: Bearer <token>"
   localhost-only: true     # bind 127.0.0.1 only (recommended)
   allow-quarantine: false  # serve quarantined (infected) samples too — off by default
 
