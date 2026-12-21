@@ -54,10 +54,21 @@ public final class GuardAgent {
             File guardFolder = new File(serverRoot, "guardio");
             SelfIntegrity.Status selfSt = SelfIntegrity.check(guardFolder, true);
             if (selfSt == SelfIntegrity.Status.TAMPERED) {
-                logRed("SELF-INTEGRITY: Guardio's own jar changed since its baseline (possible tamper / injection).");
-                if ("refuse".equalsIgnoreCase(prop(guardFolder, "self-protect", "warn"))) {
-                    logRed("self-protect=refuse - refusing to start. Delete guardio/guardio.self if YOU updated Guardio.");
-                    System.exit(3);
+                String mode = prop(guardFolder, "self-protect", "warn").trim();
+                logRed("SELF-INTEGRITY: Guardio's own jar or its record changed (possible tamper / injection): "
+                        + SelfIntegrity.lastReason());
+                if (!mode.equalsIgnoreCase("off")) {
+                    if (mode.equalsIgnoreCase("refuse")) {
+                        logRed("self-protect=refuse - refusing to start. If YOU updated Guardio run "
+                                + "'java -jar <guardio jar> --accept-self'.");
+                        System.exit(3);
+                    }
+                    if (!SelfIntegrity.lockedDown()) { // the launcher may already have locked + alerted
+                        SelfIntegrity.lockDown(SelfIntegrity.lastReason());
+                        Notifier.send(prop(guardFolder, "discord-webhook", ""),
+                                "🛑 **Guardio**: its own jar or record failed the integrity check - locked down "
+                                        + "(no new jars trusted, no auto-heal).");
+                    }
                 }
             }
             File quarantine = new File(guardFolder, "quarantine");
@@ -105,12 +116,13 @@ public final class GuardAgent {
                             continue; // transient read error - leave it for the next pass
                         }
                         if (dr.isEmpty()) {
-                            if (vault.trust(jar, rel)) {
+                            if (vault.trust(jar, rel, sha)) {
                                 mapped++;
                                 report.add("DEV-REMAP " + rel);
                                 log("dev-plugin updated -> re-baselined: " + rel);
+                                continue;
                             }
-                            continue;
+                            // re-baseline refused (locked down / tampered entry): treat it as a changed jar below
                         }
                         // else: the dev build actually tripped a signature - fall through and quarantine it.
                     }
@@ -146,7 +158,7 @@ public final class GuardAgent {
                             report.add("UNVERIFIED " + rel + " :: " + String.join("; ", sus));
                             logRed("SUSPICIOUS new plugin NOT trusted automatically: " + rel + " -> "
                                     + String.join("; ", sus) + " (review it, then /guardio trust " + jar.getName() + ")");
-                        } else if (vault.trust(jar, rel)) {
+                        } else if (vault.trust(jar, rel, sha)) {
                             mapped++;
                             report.add("MAPPED " + rel + (reasons.isEmpty() ? "" : " (whitelisted)"));
                         }

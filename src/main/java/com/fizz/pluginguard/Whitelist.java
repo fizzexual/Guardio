@@ -5,12 +5,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /**
- * A plain-text allow-list at {@code plugins/PluginGuard/whitelist.txt} — one jar name (or name fragment)
- * per line, {@code #} comments allowed. A jar whose name matches is never signature-flagged (it's still
- * integrity-checked once mapped). Plain text so the pre-server agent can read it without a YAML parser.
+ * A plain-text allow-list at {@code guardio/whitelist.txt} — one exact jar file name per line
+ * ({@code #} comments allowed; see {@link NameList}). A jar whose name matches is never signature-flagged (it's
+ * still integrity-checked once mapped). Plain text so the pre-server agent can read it without a YAML parser.
  */
 final class Whitelist {
 
@@ -23,8 +22,12 @@ final class Whitelist {
         if (f.isFile()) {
             try {
                 for (String line : Files.readAllLines(f.toPath())) {
-                    String s = line.trim().toLowerCase(Locale.ROOT);
-                    if (!s.isEmpty() && !s.startsWith("#")) {
+                    String t = line.trim();
+                    if (t.isEmpty() || t.startsWith("#")) {
+                        continue;
+                    }
+                    String s = NameList.clean(t, "whitelist.txt");
+                    if (s != null) {
                         out.add(s);
                     }
                 }
@@ -36,17 +39,14 @@ final class Whitelist {
     }
 
     static boolean allows(String jarName, List<String> whitelist) {
-        String n = jarName.toLowerCase(Locale.ROOT);
-        for (String w : whitelist) {
-            if (n.contains(w)) {
-                return true;
-            }
-        }
-        return false;
+        return NameList.matches(jarName, whitelist);
     }
 
     /** Appends a name/fragment to the whitelist file (creating it if needed). */
     static void add(File guardFolder, String entry) throws IOException {
+        if (NameList.clean(entry, "whitelist.txt") == null) {
+            throw new IllegalArgumentException("not an exact jar file name: '" + entry + "'");
+        }
         guardFolder.mkdirs();
         File f = new File(guardFolder, "whitelist.txt");
         String line = entry.trim() + System.lineSeparator();

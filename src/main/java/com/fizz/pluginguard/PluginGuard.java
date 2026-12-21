@@ -50,7 +50,7 @@ import java.util.zip.ZipFile;
 public final class PluginGuard extends JavaPlugin implements CommandExecutor, TabCompleter {
 
     private static final List<String> SUBS =
-            List.of("scan", "status", "version", "doctor", "report", "trust", "restore", "allow", "heal", "reload");
+            List.of("scan", "status", "version", "doctor", "report", "trust", "restore", "allow", "heal", "reload", "rebaseline");
 
     private record Pending(File infected, String rel, File clean, File quarantineDir) {
     }
@@ -115,6 +115,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         copyResourceIfMissing("messages.yml", msgFile);
         this.msg = new Messages(YamlConfiguration.loadConfiguration(msgFile), Messages.bundledDefaults(this::getResource));
 
+        StateLog.setSink(m -> getLogger().severe(m));
         this.vault = new Vault(home);
         this.scanner = new JarScanner(c.getStringList("signatures.entry"), c.getStringList("signatures.content"));
         this.roots = c.getStringList("scanning.roots").isEmpty() ? Roots.DEFAULTS : c.getStringList("scanning.roots");
@@ -388,6 +389,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         List<ScanResult> results = new ArrayList<>();
         List<String> events = new ArrayList<>();
         Map<String, String> snapshot = new LinkedHashMap<>();
+        lockdownNotice();
         for (File jar : Roots.listJars(serverRoot, roots, home)) {
             String rel = Vault.rel(serverRoot, jar);
             List<String> sigReasons = scanner.scan(jar);
@@ -429,13 +431,16 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
             // (sigHit covers signature + threat-feed + allowlist) still gate this, so an actually-infected dev
             // build is NOT silently trusted.
             if (inVault && !hashMatch && !sigHit && DevPlugins.matches(jar.getName(), devPlugins)) {
-                if (remediate && vault.trust(jar, rel)) {
+                boolean rebased = remediate && vault.trust(jar, rel, sha);
+                if (rebased) {
                     getLogger().info("dev-plugin updated -> re-baselined: " + rel);
                     if (discordAlert("restore")) {
                         events.add("🔧 dev-plugin re-baselined: " + rel);
                     }
                 }
-                hashMatch = true; // treat as trusted against the refreshed baseline (don't flag your own rebuild)
+                // Don't flag your own rebuild - but only if the baseline really moved (a locked-down Guardio or a
+                // tampered vault entry refuses the re-baseline, and then the swap must still show as a mismatch).
+                hashMatch = rebased || (!remediate && !SelfIntegrity.lockedDown() && !vault.isTampered(rel));
             }
 
             ScanResult r = new ScanResult(jar, sha, sigHit, inVault, hashMatch, reasons);
@@ -459,7 +464,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                 if (!flags.isEmpty()) {
                     getLogger().warning("  NOT trusted automatically: review " + rel + ", then /guardio trust "
                             + jar.getName());
-                } else if (autoMap && remediate && vault.trust(jar, rel)) {
+                } else if (autoMap && remediate && vault.trust(jar, rel, sha)) {
                     getLogger().info("mapped new jar into vault baseline: " + rel);
                 }
             }
@@ -647,6 +652,10 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
     // ---- Auto-heal ----------------------------------------------------------
 
     private void heal(CommandSender sender) {
+        if (SelfIntegrity.lockedDown()) {
+            getLogger().severe("auto-heal skipped: Guardio is locked down (its own jar failed the integrity check).");
+            return;
+        }
         File quarantine = new File(home, "quarantine");
         List<File> infectedFiles = new ArrayList<>();
         collectInfected(quarantine, infectedFiles);
@@ -881,6 +890,12 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                 }
             }
             case "doctor" -> doctor(sender);
+            case "rebaseline" -> {
+                int n = vault.rebaseline();
+                sendRaw(sender, n < 0 ? "§cCould not re-baseline the vault (no state key could be created)."
+                        : "§aVault re-baselined: " + n + " copy/copies signed as they are on disk. Run /guardio scan "
+                                + "and check every jar before you rely on it.");
+            }
             case "report" -> {
                 writeReports(lastResults);
                 send(sender, msg.get("report.written", "path", "guardio/report.html"));
@@ -918,7 +933,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                     Whitelist.add(home, args[1]);
                     whitelist = Whitelist.load(home);
                     File jar = resolveJar(args[1]);
-                    if (jar != null && vault.trust(jar, Vault.rel(serverRoot, jar))) {
+                    if (jar != null && vault.trustOperator(jar, Vault.rel(serverRoot, jar))) {
                         unstage(Vault.rel(serverRoot, jar));
                     }
                     send(sender, msg.get("allow.done", "jar", args[1]));
@@ -953,6 +968,9 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         line(s, System.getProperty("guardio.launcher") != null, "Launcher active (server-jar healing on)");
         line(s, System.getProperty("guardio.agent") != null, "Pre-load agent active");
         line(s, vault.size() > 0, "Vault baseline set (" + vault.size() + " jars)");
+        line(s, vault.mode() == Vault.Mode.PROTECTED && vault.tamperedCount() == 0,
+                "Vault signed and untouched (" + vault.describe().get(0) + ", tampered entries: " + vault.tamperedCount() + ")");
+        line(s, !SelfIntegrity.lockedDown(), "Guardio not locked down (its own jar passed the integrity check)");
         line(s, config.getInt("config-version", 1) >= 2, "Config up to date (v" + config.getInt("config-version", 1) + ")");
         line(s, home.canWrite(), "guardio/ is writable");
         line(s, threatFeed != null, "Threat feed loaded (" + (threatFeed != null ? threatFeed.size() : 0) + " hashes)");
@@ -1017,7 +1035,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
             int n = 0;
             for (File jar : Roots.listJars(serverRoot, roots, home)) {
                 String rel = Vault.rel(serverRoot, jar);
-                if (vault.trust(jar, rel)) {
+                if (vault.trustOperator(jar, rel)) {
                     unstage(rel);
                     n++;
                 }
@@ -1031,7 +1049,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                 return;
             }
             String rel = Vault.rel(serverRoot, jar);
-            boolean ok = vault.trust(jar, rel);
+            boolean ok = vault.trustOperator(jar, rel);
             if (ok) {
                 unstage(rel);
             }
@@ -1074,6 +1092,28 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
 
     private String agentActive() {
         return System.getProperty("guardio.agent") != null ? "&ayes" : "&cno";
+    }
+
+    private volatile boolean lockdownAlerted;
+
+    /** Red line on EVERY scan while locked down; one Discord alert per run. */
+    private void lockdownNotice() {
+        if (!SelfIntegrity.lockedDown()) {
+            return;
+        }
+        getLogger().severe("LOCKED DOWN: Guardio's own jar failed its integrity check. New jars are NOT trusted or "
+                + "mapped, auto-heal is off. Verify the Guardio jar; if you updated it yourself run "
+                + "'java -jar guardio.jar --accept-self'.");
+        if (!lockdownAlerted) {
+            lockdownAlerted = true;
+            if (webhook != null && !webhook.isBlank()) {
+                String text = "🛑 Guardio on " + serverName + " is LOCKED DOWN: its own jar failed the integrity check "
+                        + "(possible tamper). No new jars are trusted and auto-heal is off.";
+                Thread t = new Thread(() -> Notifier.send(webhook, text), "Guardio-alert"); // scan runs in onLoad
+                t.setDaemon(true);
+                t.start();
+            }
+        }
     }
 
     private void alertOps(String colored) {

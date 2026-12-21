@@ -55,6 +55,8 @@ public final class GuardioLauncher {
 
     public static void main(String[] args) throws Exception {
         boolean scanOnly = Arrays.asList(args).contains("--scan-only");
+        boolean acceptSelf = Arrays.asList(args).contains("--accept-self");
+        boolean rebaselineVault = Arrays.asList(args).contains("--rebaseline-vault");
         File selfJar = ownJar();
         // Server root = the folder that holds guardio-v1.0.0.jar, so double-clicking the jar works no matter
         // what working directory the OS hands us. Falls back to the current directory.
@@ -64,7 +66,7 @@ public final class GuardioLauncher {
 
         // Double-clicked on Windows (javaw -> no console)? Reopen in a real console window so the server is
         // visible and you can type commands; then this windowless process exits.
-        if (!scanOnly && isWindows() && launchedByJavaw() && reopenInConsole(selfJar, serverRoot)) {
+        if (!scanOnly && !acceptSelf && !rebaselineVault && isWindows() && launchedByJavaw() && reopenInConsole(selfJar, serverRoot)) {
             return;
         }
 
@@ -87,6 +89,19 @@ public final class GuardioLauncher {
             }
         }
 
+        if (acceptSelf || rebaselineVault) {
+            // One-shot operator commands: they change Guardio's own signed state, then exit without starting.
+            if (acceptSelf) {
+                SelfIntegrity.rebaseline(guardFolder);
+                banner("--accept-self: this Guardio jar is now the recorded, signed baseline.");
+            }
+            if (rebaselineVault) {
+                int n = Vault.rebaseline(guardFolder);
+                banner(n < 0 ? "--rebaseline-vault: FAILED (no state key could be created)"
+                        : "--rebaseline-vault: " + n + " vault copy/copies signed as they are on disk. Scan before you trust them.");
+            }
+            return;
+        }
         banner("Guardio launcher - guarding the whole server BEFORE it loads...");
         selfCheck(guardFolder, cfg);
         ensurePluginCopy(serverRoot, selfJar); // keep a synced copy in plugins/ so the in-server plugin loads
@@ -258,15 +273,20 @@ public final class GuardioLauncher {
         logRed("SELF-INTEGRITY: Guardio's own jar changed since the recorded baseline (possible tamper / injection).");
         Notifier.send(cfg.get("discord-webhook", ""), "🛑 **Guardio / " + serverName(cfg, guardFolder.getParentFile())
                 + "**: the Guardio jar changed since its baseline (possible tamper).");
+        logRed("reason: " + SelfIntegrity.lastReason());
+        if (mode.equals("off")) {
+            SelfIntegrity.rebaseline(guardFolder); // self-protect=off: accept the change silently, as before
+            return;
+        }
         if (mode.equals("refuse")) {
-            logRed("self-protect=refuse - refusing to start. If YOU updated Guardio, delete guardio/guardio.self "
-                    + "to accept the new build; otherwise re-download Guardio from a trusted source.");
+            logRed("self-protect=refuse - refusing to start. If YOU updated Guardio, run "
+                    + "'java -jar <guardio jar> --accept-self' to accept the new build; otherwise re-download "
+                    + "Guardio from a trusted source.");
             System.exit(3);
         }
-        if (!mode.equals("off")) {
-            logRed("(self-protect=warn) accepting this change + re-baselining. Set self-protect=refuse to harden.");
-        }
-        SelfIntegrity.rebaseline(guardFolder); // warn/off: accept the change so legit updates aren't sticky
+        // warn (default): keep the server running, but locked down for this run, and do NOT re-baseline - a
+        // tampered jar must not become the baseline just because it booted once.
+        SelfIntegrity.lockDown(SelfIntegrity.lastReason());
     }
 
     private static File ownJar() {
@@ -297,6 +317,10 @@ public final class GuardioLauncher {
         int restored = 0;
         int mapped = 0;
         List<String> events = new ArrayList<>(); // collected for one Discord summary
+        if (vault.mode() == Vault.Mode.UNTRUSTED || vault.tamperedCount() > 0) {
+            events.add("🛑 vault not trusted: " + (vault.mode() == Vault.Mode.UNTRUSTED ? vault.untrustedReason()
+                    : vault.tamperedCount() + " vault copy/copies no longer match their signed hash"));
+        }
 
         // 1) The server jar - heal it (download a clean copy) if missing / infected (signature or threat-feed) / tampered.
         File serverJar = serverJarName.isBlank() ? null : new File(serverRoot, serverJarName);
@@ -311,6 +335,13 @@ public final class GuardioLauncher {
                 boolean infected = !missing && (!sr.isEmpty() || feed.contains(sha));
                 boolean tampered = !missing && vault.has(serverJarName)
                         && (sha == null || !sha.equals(vault.hash(serverJarName)));
+                if ((missing || infected || tampered) && SelfIntegrity.lockedDown()) {
+                    logRed("server jar " + serverJarName + " is bad (missing/infected/modified) and Guardio is locked "
+                            + "down: no auto-download while Guardio's own jar is untrusted. Refusing to launch.");
+                    Notifier.send(webhook, "🛑 **Guardio / " + serverName + "**: server jar `" + serverJarName
+                            + "` is bad and Guardio is locked down - not healing, refusing to start.");
+                    System.exit(2);
+                }
                 if (missing || infected || tampered) {
                     logRed("server jar " + serverJarName + (missing ? " is MISSING"
                             : infected ? " is INFECTED" : " was MODIFIED (differs from the trusted copy)")
@@ -368,8 +399,7 @@ public final class GuardioLauncher {
                         logRed("could not read dev-plugin " + rel + " - skipped this scan");
                         continue;
                     }
-                    if (dr.isEmpty()) {
-                        vault.trust(jar, rel);
+                    if (dr.isEmpty() && vault.trust(jar, rel, sha)) {
                         mapped++;
                         events.add("🔧 dev-plugin `" + rel + "` updated -> re-baselined");
                         logGrn("dev-plugin updated -> re-baselined: " + rel);
@@ -411,7 +441,7 @@ public final class GuardioLauncher {
                         events.add("⚠️ suspicious, NOT trusted `" + rel + "` :: " + String.join("; ", sus));
                         logRed("SUSPICIOUS (report-only, NOT quarantined, NOT trusted) " + rel + " :: "
                                 + String.join("; ", sus) + " - review it, then /guardio trust " + jar.getName());
-                    } else if (vault.trust(jar, rel)) {
+                    } else if (vault.trust(jar, rel, sha)) {
                         mapped++;
                     }
                 }
@@ -599,6 +629,9 @@ public final class GuardioLauncher {
         cmd.add(javaBin);
         cmd.addAll(jvm);
         cmd.add("-Dguardio.launcher=true"); // marker so the in-server plugin knows it was launched via Guardio
+        if (SelfIntegrity.lockedDown()) {
+            cmd.add("-D" + SelfIntegrity.LOCK_PROPERTY + "=true"); // the plugin + agent in the child JVM stay locked
+        }
         if (Boolean.parseBoolean(cfg.get("use-agent", "true")) && self != null) {
             cmd.add("-javaagent:" + self.getPath());
         }

@@ -152,8 +152,8 @@ discord · signatures`), `guardio/messages.yml` (i18n), `guardio/guardio.propert
 
 ## 9. Boundary conditions (honest limits)
 
-**Developer mode.** Operators who compile their own plugins set `dev-plugins=NameA,NameB` in
-`guardio/guardio.properties` (jar‑name fragments). A change to a matching jar is **re‑baselined** (the vault is
+**Developer mode.** Operators who compile their own plugins set `dev-plugins=NameA.jar,NameB.jar` in
+`guardio/guardio.properties` (exact jar file names, case‑insensitive; `.jar` is optional; no substrings, wildcards or paths). A change to a matching jar is **re‑baselined** (the vault is
 updated to the new build) instead of being quarantined or reverted — so a developer can iterate while Guardio
 stays fully armed against everything else. The malware layers (signature, threat‑feed) still gate it: a
 dev‑plugin that actually trips one is still quarantined. Only list jars you build yourself.
@@ -178,6 +178,18 @@ threat‑feed‑by‑hash, and reload idempotency via `/gtest {signature│heuri
   infector injects classes into Guardio's own jar, the bytes change and `self-protect=refuse` aborts startup
   (exit 3) with an alert. **Honest scope:** this stops the *automated* malware (it won't re‑baseline Guardio's
   record); a *targeted human* who controls the box can patch the check out — no self‑check can defeat that.
+- **Signed state.** `guardio/vault.manifest` (path, SHA‑256, size, time per vault copy) and `guardio/guardio.self`
+  carry an HMAC‑SHA256 made with a key kept **outside** the server folder
+  (`<user.home>/.guardio/<16 hex of sha256(server path)>.key`, 32 random bytes, owner‑only where the OS allows).
+  Malware that swaps `plugins/X.jar` *and* `guardio/vault/X.jar` is caught: the copy no longer matches its signed
+  hash, so it is not trusted, not restored from and never re‑trusted automatically (`/guardio trust <jar>` by
+  hand clears it). A manifest with a bad signature, a manifest with no key, or a key with no manifest makes the whole
+  vault untrusted until the operator runs `/guardio rebaseline` (or `java -jar guardio.jar --rebaseline-vault`).
+  Keep `~/.guardio` when you move or rebuild the server (containers: mount it), or you will have to re‑baseline.
+  When the self‑check finds Guardio's own jar or `guardio.self` tampered, `self-protect=warn` (default) keeps the
+  server running but **locks Guardio down** for that run: nothing new is trusted or mapped, no auto‑heal, a red
+  line on every scan and a Discord alert. The record is not re‑baselined on its own; accept a legitimate update
+  with `java -jar guardio.jar --accept-self`. **Honest scope:** code running as the same OS user can read the key.
 - **Obfuscation.** `mvn package -Prelease` runs ProGuard to rename all internal classes and strip debug info
   (deters decompilation / cracking) while keeping the entry points so it still loads. Plain `mvn package` stays
   readable for development. Obfuscation is *deterrence*, not invincibility.

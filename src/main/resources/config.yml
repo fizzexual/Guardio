@@ -46,7 +46,7 @@ response:
   # Allowlist-only: refuse (quarantine) any NEW plugin that isn't already trusted/whitelisted. Strict mode.
   allowlist-only: false
   # DEVELOPER MODE — plugins you compile + rebuild yourself. Set in guardio/guardio.properties as
-  #   dev-plugins=Hyblock,HyData,BossForge
+  #   dev-plugins=Hyblock.jar,HyData.jar,BossForge.jar   (exact file names; no substrings or wildcards)
   # (single source, because the pre-load launcher/agent read it too). A change to a matching jar is
   # re-baselined instead of quarantined/reverted — but it's STILL scanned for malware signatures, so an
   # infected build is still caught. Only list jars you build yourself.
