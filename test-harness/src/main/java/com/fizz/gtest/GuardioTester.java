@@ -46,7 +46,7 @@ public final class GuardioTester extends JavaPlugin implements CommandExecutor, 
 
     @Override
     public void onLoad() {
-        getLogger().info("onLoad"); // a reload must run it again, as a server start does
+        getServer().getLogger().info("GuardioTester onLoad"); // not the plugin logger: a reload quietens that one
     }
 
     @Override
