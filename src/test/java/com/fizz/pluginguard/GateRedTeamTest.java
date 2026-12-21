@@ -2,8 +2,6 @@ package com.fizz.pluginguard;
 
 import com.fizz.pluginguard.rt.Gate;
 
-import javax.tools.JavaCompiler;
-import javax.tools.ToolProvider;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -31,7 +29,7 @@ import java.util.jar.JarOutputStream;
  * Regression tests for the holes found by attacking the runtime gate: classes that could not be rewritten ran
  * unchecked, code compiled at run time, the lock in a system property, stopping Guardio's tasks and listeners, a jar
  * loaded faster than the file watcher, and the related ways around the call-site rewriting.
- * Run: java -cp "build/c;build/test" com.fizz.pluginguard.GateRedTeamTest <workdir> [ignored...]
+ * Run: java -cp "build/c;build/test-java<n>" com.fizz.pluginguard.GateRedTeamTest <workdir> [ignored...]
  */
 public final class GateRedTeamTest {
 
@@ -296,16 +294,35 @@ public final class GateRedTeamTest {
         blocked(() -> call(merge, "run", false, api0), "exec", "exec in that class");
         blocked(() -> call(merge, "run", true, api0), "exec", "exec in that class, other branch");
 
-        try {
-            Class<?> opt = l.load("fx2.Optional");
-            check(l.rewritten.contains("fx2/Optional"), "a class that merges two types of a MISSING dependency is rewritten");
-            blocked(() -> call(opt, "run", 0), "exec", "exec in the class with the missing dependency");
-        } catch (Throwable e) {
-            check(false, "a class that merges two types of a MISSING dependency loads and is gated -- " + e);
-        }
+        // Merging two types of a dependency that is not there: the unmodified class cannot link either (the verifier
+        // needs the missing type). The rewrite keeps the class's own stack map frames, so it behaves the same.
+        String original = linking(new ClassLoader(api) {
+            @Override
+            protected Class<?> findClass(String cn) throws ClassNotFoundException {
+                try {
+                    byte[] b = Files.readAllBytes(pluginClasses.resolve(cn.replace('.', '/') + ".class"));
+                    return defineClass(cn, b, 0, b.length);
+                } catch (IOException e) {
+                    throw new ClassNotFoundException(cn, e);
+                }
+            }
+        }, "fx2.Optional");
+        String gated = linking(l, "fx2.Optional");
+        check(l.rewritten.contains("fx2/Optional"), "a class that merges two types of a MISSING dependency is rewritten");
+        check(original.contains("opt/Base") && original.equals(gated),
+                "...and links exactly as the unmodified one does (not at all): " + original + " | " + gated);
 
         check(l.loaderCalls.get() == 0, "rewriting never asks the plugin's class loader for anything (code it runs"
                 + " during a transform would load unchecked): " + l.loaderCalls.get() + " calls");
+    }
+
+    private static String linking(ClassLoader l, String name) {
+        try {
+            Class.forName(name, true, l);
+            return "links";
+        } catch (Throwable t) {
+            return t.getClass().getSimpleName() + ": " + t.getMessage();
+        }
     }
 
     /** Whatever a plugin can hook must not be called while a class is transformed. */
@@ -315,7 +332,7 @@ public final class GateRedTeamTest {
         boolean[] counting = {false};
         Path jar = jar(pluginClasses, plugins.resolve("Hooks.jar"));
         // the JDK does not let a plugin replace the "file" handler, but any other protocol is its own code
-        URL hooked = URL.of(java.net.URI.create("mem:/plugin.jar"), new java.net.URLStreamHandler() {
+        URL hooked = new URL(null, "mem:/plugin.jar", new java.net.URLStreamHandler() { // URL.of is Java 20
             @Override
             protected java.net.URLConnection openConnection(URL u) throws IOException {
                 throw new IOException("unused");
@@ -488,6 +505,11 @@ public final class GateRedTeamTest {
                 {"serviceTool", "ServiceLoader.load(ToolProvider)"}, {"reflCompiler", "reflective getSystemJavaCompiler"},
                 {"reflJshell", "reflective JShell.builder"}, {"reflJavac", "Class.forName of a javac class"},
                 {"refCompiler", "ToolProvider::getSystemJavaCompiler"}}) {
+            if (c[0].equals("reflJshell") && ModuleLayer.boot().findModule("jdk.jshell").isEmpty()) {
+                // reflection has to find the class before the gate is asked, and this runtime does not have it
+                System.out.println("SKIP " + c[1] + " (this Java runtime has no jdk.jshell module)");
+                continue;
+            }
             blocked(() -> call(t, c[0]), "define-class", c[1]);
         }
         blocked(() -> call(t, "jvmtiLoad"), "attach-agent", "loading a Java agent through the DiagnosticCommand bean");
@@ -802,7 +824,7 @@ public final class GateRedTeamTest {
     private static void compile(String sources, Path out, String classpath) throws Exception {
         Files.createDirectories(out);
         Path src = out.resolveSibling(out.getFileName() + "-src");
-        List<String> args = new ArrayList<>(List.of("--release", "25", "-proc:none", "-nowarn", "-d", out.toString()));
+        List<String> args = new ArrayList<>(List.of("-proc:none", "-nowarn", "-d", out.toString()));
         if (classpath != null) {
             args.addAll(List.of("-cp", classpath));
         }
@@ -822,8 +844,7 @@ public final class GateRedTeamTest {
                 sb.append(line).append('\n');
             }
         }
-        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
-        if (jc.run(null, null, null, args.toArray(new String[0])) != 0) {
+        if (TestJavac.run(args.toArray(new String[0])) != 0) {
             throw new IllegalStateException("fixture compile failed");
         }
     }

@@ -1,7 +1,7 @@
 name: Guardio
 version: '${project.version}'
 main: com.fizz.pluginguard.PluginGuard
-api-version: '1.21'
+api-version: '1.19'
 load: STARTUP
 author: Fizz
 description: Detects, quarantines, and restores tampered/infected plugin jars on load.

@@ -1,7 +1,7 @@
 name: GuardioTester
 version: '${project.version}'
 main: com.fizz.gtest.GuardioTester
-api-version: '1.21'
+api-version: '1.19'
 author: Fizz
 description: Harmless test harness for Guardio — generates decoys that trip each detection layer.
 commands:

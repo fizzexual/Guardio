@@ -26,7 +26,7 @@ import java.util.zip.ZipOutputStream;
 /**
  * Supply-chain tests: the signed rule pack, the healer, the download endpoint and the Discord notifier.
  * Nothing needs the internet; local servers on 127.0.0.1 stand in for GitHub / Modrinth / Discord.
- * Run: java -cp "build/c;build/test" com.fizz.pluginguard.SupplyTest <workdir> [ignored extra args]
+ * Run: java -cp "build/c;build/test-java<n>" com.fizz.pluginguard.SupplyTest <workdir> [ignored extra args]
  * Needs to start in the repository root (it reads docs/rules/guardio-rules.txt).
  */
 public final class SupplyTest {

@@ -235,7 +235,11 @@ final class Reloader {
                 return (Plugin) m.invoke(im, file.toPath());
             }
         }
-        return pm.loadPlugin(file); // SimplePluginManager (older / non-Paper)
+        Plugin loaded = pm.loadPlugin(file); // SimplePluginManager (Paper before 1.19.3, non-Paper)
+        if (loaded != null) {
+            loaded.onLoad(); // at startup the server calls it itself; this loadPlugin does not
+        }
+        return loaded;
     }
 
     /** The real PaperPluginInstanceManager (holds the live plugin lists + the working runtime loadPlugin(Path)).

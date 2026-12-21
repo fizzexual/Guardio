@@ -27,6 +27,9 @@ public final class GateRules {
             if (owner.equals("*")) {
                 return true;
             }
+            if (owner.startsWith("*/")) {
+                return o.endsWith(owner.substring(1)); // CraftBukkit's package carries the version up to 1.20.4
+            }
             return owner.endsWith("/") ? o.startsWith(owner) : owner.equals(o);
         }
     }
@@ -45,6 +48,7 @@ public final class GateRules {
     private static final String STR = "Ljava/lang/String;";
     private static final String CLS = "Ljava/lang/Class;";
     private static final String PLUGIN = "Lorg/bukkit/plugin/Plugin;";
+    private static final String PAPER_REFLECTION = "io/papermc/paper/pluginremap/reflect/PaperReflectionHolder";
 
     static {
         // OS commands
@@ -71,6 +75,7 @@ public final class GateRules {
         r("java/lang/Runtime", "loadLibrary", null, "native", "p0", "");
         r("java/lang/foreign/SymbolLookup", "libraryLookup", null, "native", "p0", "");
         r("java/lang/foreign/Linker", "nativeLinker", null, "native", "", "");
+        r("jdk/incubator/foreign/CLinker", "getInstance", null, "native", "", ""); // the same on Java 17
         // file writes
         r("java/io/FileOutputStream", "<init>", null, "write", "p0in:" + FILE_OR_STRING, "");
         r("java/io/FileWriter", "<init>", null, "write", "p0in:" + FILE_OR_STRING, "");
@@ -123,6 +128,8 @@ public final class GateRules {
         r("java/lang/System", "setProperty", null, "sysprop", "p0", "");
         r("java/lang/System", "clearProperty", null, "sysprop", "p0", "");
         r("java/lang/System", "setProperties", null, "sysprops", "", "");
+        // Java 17 still allows it: a security manager could veto Guardio's own file operations
+        r("java/lang/System", "setSecurityManager", null, "secman", "", "");
         for (String owner : List.of("java/util/Properties", "java/util/Hashtable", "java/util/Map", "java/util/Dictionary")) {
             for (String n : List.of("put", "setProperty", "remove", "putIfAbsent", "replace", "merge", "compute",
                     "computeIfAbsent", "computeIfPresent")) {
@@ -135,13 +142,17 @@ public final class GateRules {
         r("*", "cancelTasks", "(" + PLUGIN + ")V", "stop", "p0", "");
         r("*", "cancelTask", "(I)V", "stop-task", "recv", "p0");
         r("org/bukkit/scheduler/BukkitTask", "cancel", "()V", "stop", "recv", "");
+        r("*/scheduler/CraftTask", "cancel", "()V", "stop", "recv", "");
+        r("*/scheduler/CraftAsyncTask", "cancel", "()V", "stop", "recv", "");
         r("io/papermc/paper/threadedregions/scheduler/ScheduledTask", "cancel", null, "stop", "recv", "");
         r("*", "unregisterAll", "(" + PLUGIN + ")V", "stop", "p0", "");
         r("org/bukkit/event/HandlerList", "unregisterAll", "(Lorg/bukkit/event/Listener;)V", "stop", "p0", "");
         r("org/bukkit/event/HandlerList", "unregisterAll", "()V", "stop-all", "", "");
         r("org/bukkit/event/HandlerList", "unregister", null, "stop", "p0", "");
-        r("org/bukkit/plugin/ServicesManager", "unregister", "(Ljava/lang/Object;)V", "stop", "p0", "");
-        r("org/bukkit/plugin/ServicesManager", "unregister", "(" + CLS + "Ljava/lang/Object;)V", "stop", "p1", "");
+        for (String owner : List.of("org/bukkit/plugin/ServicesManager", "org/bukkit/plugin/SimpleServicesManager")) {
+            r(owner, "unregister", "(Ljava/lang/Object;)V", "stop", "p0", "");
+            r(owner, "unregister", "(" + CLS + "Ljava/lang/Object;)V", "stop", "p1", "");
+        }
         for (String owner : List.of("org/bukkit/plugin/PluginManager", "org/bukkit/plugin/SimplePluginManager")) {
             r(owner, "disablePlugins", "()V", "stop-all", "", "");
             r(owner, "clearPlugins", "()V", "stop-all", "", "");
@@ -164,6 +175,16 @@ public final class GateRules {
         for (String n : List.of("findVirtual", "findStatic", "findSpecial")) {
             r("java/lang/invoke/MethodHandles$Lookup", n, null, "mh-getmethod", "p0", "p1");
         }
+        r("java/lang/invoke/MethodHandles$Lookup", "bind", null, "bind", "p0", "p1");
+        r(PAPER_REFLECTION, "bind", null, "bind", "p1", "p2");
+        // JDK helpers that call any method by its name
+        r("java/beans/Statement", "<init>", null, "bind", "p0", "p1");
+        r("java/beans/Expression", "<init>", "(Ljava/lang/Object;" + STR + "[Ljava/lang/Object;)V", "bind", "p0", "p1");
+        r("java/beans/Expression", "<init>", "(Ljava/lang/Object;Ljava/lang/Object;" + STR + "[Ljava/lang/Object;)V",
+                "bind", "p1", "p2");
+        r("java/beans/EventHandler", "<init>", null, "bind", "p0", "p1");
+        r("java/beans/EventHandler", "create", null, "bind", "p1", "p2");
+        r("java/beans/XMLDecoder", "<init>", null, "xmldecoder", "", "");
         r("java/lang/invoke/MethodHandles$Lookup", "findConstructor", null, "mh-getctor", "p0", "");
         for (String n : List.of("findGetter", "findSetter", "findStaticGetter", "findStaticSetter", "findVarHandle",
                 "findStaticVarHandle")) {
@@ -174,6 +195,23 @@ public final class GateRules {
         r("java/lang/invoke/MethodHandles$Lookup", "unreflectConstructor", null, "unreflect", "p0", "");
         r("java/lang/reflect/Method", "invoke", null, "minvoke", "", "");
         r("java/lang/reflect/Constructor", "newInstance", null, "cnew", "", "");
+        // Paper 1.20.5 to 1.21.x rewrites a plugin's reflection and defineClass calls into static calls on this
+        // class before the gate sees them. The receiver becomes the first parameter.
+        r(PAPER_REFLECTION, "forName", null, "forname", "t:" + STR, "");
+        for (String n : List.of("getMethod", "getDeclaredMethod")) {
+            r(PAPER_REFLECTION, n, null, "getmethod", "p0", "p1");
+        }
+        for (String n : List.of("getField", "getDeclaredField")) {
+            r(PAPER_REFLECTION, n, null, "guardclass", "p0", "");
+        }
+        for (String n : List.of("findVirtual", "findStatic", "findSpecial")) {
+            r(PAPER_REFLECTION, n, null, "mh-getmethod", "p1", "p2");
+        }
+        for (String n : List.of("findGetter", "findSetter", "findStaticGetter", "findStaticSetter", "findVarHandle",
+                "findStaticVarHandle")) {
+            r(PAPER_REFLECTION, n, null, "guardclass", "p1", "");
+        }
+        r(PAPER_REFLECTION, "defineClass", null, "define", "t:" + STR, "");
     }
 
     private GateRules() {

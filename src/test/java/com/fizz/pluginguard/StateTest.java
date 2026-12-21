@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Tests for Guardio's own state: the signed vault manifest, the key outside the server folder, exact-name lists,
  * locked-down mode and the signed guardio.self. Every scenario gets its own throw-away server folder; the key
  * folder is pointed at the work directory through user.home, so nothing under the real home is touched.
- * Run: java -cp "build/c;build/test" com.fizz.pluginguard.StateTest <workdir>
+ * Run: java -cp "build/c;build/test-java<n>" com.fizz.pluginguard.StateTest <workdir>
  */
 public final class StateTest {
 

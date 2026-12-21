@@ -30,6 +30,9 @@ import java.util.regex.Pattern;
  * {@code runtime-allow=Plugin.jar:exec,network-classloader;Other.jar:native-load} and
  * {@code runtime-gate-unchecked=refuse|allow} (default refuse: a plugin class the gate cannot rewrite does not
  * load).</p>
+ *
+ * <p>If the gate cannot be installed the server does not start, unless {@code fail-closed=false}: plugins would run
+ * with nothing watching them.</p>
  */
 final class RuntimeGate {
 
@@ -79,7 +82,7 @@ final class RuntimeGate {
                 return;
             }
             if (!onBootstrap) {
-                System.out.println("[Guardio-Gate] ERROR behaviour gate not installed: its runtime is missing");
+                notInstalled(guardFolder, "its runtime is missing (see the error above)");
                 return;
             }
             File own = ownLocation();
@@ -92,17 +95,29 @@ final class RuntimeGate {
             }
             Gate.setUnchecked(p.getProperty("runtime-gate-unchecked", "refuse"));
             String selfSha = own != null && own.isFile() ? Hashing.sha256(own) : null;
-            try {
-                Gate.setJarCheck(jarCheck(serverRoot, guardFolder, selfSha));
-            } catch (Throwable t) {
-                System.out.println("[Guardio-Gate] ERROR jars loaded at run time are not scanned: " + t);
-            }
+            Gate.setJarCheck(jarCheck(serverRoot, guardFolder, selfSha));
             inst.addTransformer(new GateTransformer(serverRoot, selfSha), false);
             System.out.println("[Guardio-Gate] runtime gate active, mode=" + Gate.mode().name().toLowerCase(java.util.Locale.ROOT)
                     + ", watching jars under " + new File(serverRoot, "plugins").getCanonicalPath() + " (log: guardio/runtime-gate.log)");
         } catch (Throwable t) {
-            System.out.println("[Guardio-Gate] ERROR behaviour gate not installed: " + t);
+            notInstalled(new File(serverRoot(args), "guardio"), String.valueOf(t));
         }
+    }
+
+    private static void notInstalled(File guardFolder, String why) {
+        System.out.println("[Guardio-Gate] ERROR behaviour gate not installed: " + why);
+        boolean failClosed = true;
+        try {
+            failClosed = Boolean.parseBoolean(props(guardFolder).getProperty("fail-closed", "true").trim());
+        } catch (Throwable ignored) {
+            // unreadable settings: stay closed
+        }
+        if (failClosed) {
+            System.out.println("[Guardio-Gate] fail-closed=true: refusing to start with plugins nobody watches. Fix the "
+                    + "cause above (or set fail-closed=false in guardio/guardio.properties), then restart.");
+            System.exit(4);
+        }
+        System.out.println("[Guardio-Gate] fail-closed=false: continuing WITHOUT the behaviour gate.");
     }
 
     /**

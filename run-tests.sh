@@ -1,25 +1,41 @@
 #!/usr/bin/env bash
-# Offline tests (no server): build first with ./build-26.3.sh <paper folder>, then
-#   ./run-tests.sh <paper 26.3 server folder> [extra known-clean jars or folders...]
-# Compiles every src/test/java/**/*Test.java and runs each one's main(<workdir>, <clean jars...>).
-# Paper's libraries/ folder is always passed as known-clean (false-alarm check). Exit code = number of failing tests.
+# Offline tests (no server): build first with ./build.sh <paper folder>, then
+#   ./run-tests.sh [--java <java executable>] <paper server folder> [extra known-clean jars or folders...]
+# Compiles every src/test/java/**/*Test.java for Java 17 and runs each one's main(<workdir>, <clean jars...>) against
+# build/c (what the jar holds, relocated ASM included), on the java of the PATH or the one given. Paper's libraries/ folder is always passed as known-clean
+# (false-alarm check). Exit code = number of failing test classes.
 set -uo pipefail
 export MSYS_NO_PATHCONV=1   # Git Bash must not rewrite the ;-separated classpath (it dropped the Paper libraries)
-PAPER="${1:?usage: ./run-tests.sh <paper 26.3 server folder> [clean jars...]}"
+JAVA=java
+if [ "${1:-}" = "--java" ]; then JAVA="${2:?--java needs a path}"; shift 2; fi
+PAPER="${1:?usage: ./run-tests.sh [--java <java executable>] <paper server folder> [clean jars...]}"
 shift
 win() { cygpath -m "$1" 2>/dev/null || echo "$1"; }
-CP="$(win "$PAPER/versions/paper-26.3.jar")"
-while IFS= read -r j; do CP="$CP;$(win "$j")"; done < <(find "$PAPER/libraries" -name '*.jar')
-rm -rf build/test build/testwork && mkdir -p build/test build/testwork
+SEP=';'; case "$(uname -s)" in Linux*|Darwin*) SEP=':';; esac
+VER=$(sed -n "/<artifactId>pluginguard<\/artifactId>/{n;s#.*<version>\(.*\)</version>.*#\1#p}" pom.xml | tr -d '\r')
+# the classes as a folder, not the jar: run from a jar, Guardio's self-integrity check would judge the test runs
+JAR="build/c"
+[ -f "out/guardio-v$VER.jar" ] || { echo "no out/guardio-v$VER.jar: run ./build.sh first" >&2; exit 100; }
+FEATURE=$("$JAVA" -XshowSettings:properties -version 2>&1 | sed -n 's/.*java\.specification\.version = //p' | tr -d '\r')
+[ -n "$FEATURE" ] || { echo "cannot run $JAVA" >&2; exit 100; }
+# a plain runtime has no compiler for the tests' fixtures: this one compiles them then
+JAVAC="$(win "$(command -v javac)")"
+[ -f "$JAVAC" ] || JAVAC="$JAVAC.exe"
+CP=""
+while IFS= read -r j; do CP="$CP$SEP$(win "$j")"; done < <(find "$PAPER/versions" "$PAPER/libraries" -name '*.jar')
+CLASSES="build/test-java$FEATURE"
+WORK="build/testwork-java$FEATURE"
+rm -rf "$CLASSES" "$WORK" && mkdir -p "$CLASSES" "$WORK"
 mapfile -t SRC < <(find src/test/java -name '*.java')
-javac --release 25 -encoding UTF-8 -proc:none -nowarn -cp "build/c;$CP" -d build/test "${SRC[@]}" || exit 100
+javac --release 17 -encoding UTF-8 -proc:none -nowarn -cp "$JAR$CP" -d "$CLASSES" "${SRC[@]}" || exit 100
 failed=0
-for t in $(cd build/test && find . -name '*Test.class' | sed 's#^\./##; s#\.class$##; s#/#.#g' | sort); do
+echo "Tests on Java $FEATURE against $JAR, server API from $PAPER"
+for t in $(cd "$CLASSES" && find . -name '*Test.class' | sed 's#^\./##; s#\.class$##; s#/#.#g' | sort); do
   echo "== $t"
-  mkdir -p "build/testwork/$t"
-  java -cp "build/test;build/c;$CP" "$t" "build/testwork/$t" "$(win "$PAPER/libraries")" "$@"
+  mkdir -p "$WORK/$t"
+  "$JAVA" -Dguardio.test.javac="$JAVAC" -cp "$CLASSES$SEP$JAR$CP" "$t" "$WORK/$t" "$(win "$PAPER/libraries")" "$@"
   rc=$?
   [ $rc -ne 0 ] && { echo "!! $t exit $rc"; failed=$((failed+1)); }
 done
-echo "TESTS DONE: $failed failing test class(es)"
+echo "TESTS DONE: $failed failing test class(es) on Java $FEATURE"
 exit $failed

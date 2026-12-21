@@ -22,7 +22,7 @@ import java.util.zip.ZipOutputStream;
  * fingerprint (trusted jars and vault copies are re-scanned when the rules change), the coverage tiers, and the
  * honeypot deploying once. Every jar is inert (marker text only). The live disable of a running plugin needs a
  * server; see the live check in the report.
- * Run: java -cp "build/c;build/test" com.fizz.pluginguard.ResponseTest <workdir>
+ * Run: java -cp "build/c;build/test-java<n>" com.fizz.pluginguard.ResponseTest <workdir>
  */
 public final class ResponseTest {
 

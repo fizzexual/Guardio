@@ -288,7 +288,9 @@ public final class Gate {
 
     private static void background(String name, Runnable task) {
         // no inherited thread locals: their childValue() would run plugin code on the thread that is transforming
-        Thread.ofPlatform().name(name).daemon(true).inheritInheritableThreadLocals(false).start(task);
+        Thread t = new Thread(null, task, name, 0, false);
+        t.setDaemon(true);
+        t.start();
     }
 
     /** The last line the gate logged (for tests). */
@@ -350,6 +352,8 @@ public final class Gate {
                 case "mh-getmethod" -> member(a, b, jar, true);
                 case "mh-getctor" -> member(a, "<init>", jar, true);
                 case "unreflect" -> unreflect(a, jar);
+                case "bind" -> bind(a, b, jar);
+                case "xmldecoder" -> decide(jar, EXEC, "XMLDecoder calls any method its XML names");
                 case "guardclass" -> guardClass(a, jar);
                 case "compiler" -> decide(jar, DEFINE, "compile code at run time: " + describe(a));
                 case "tool" -> {
@@ -374,6 +378,7 @@ public final class Gate {
                     }
                 }
                 case "sysprops" -> decide(jar, GUARDIO_CMD, "replace all system properties");
+                case "secman" -> decide(jar, GUARDIO_CMD, "install a security manager");
                 case "props" -> {
                     if (a == System.getProperties() && isGuardioKey(b)) {
                         decide(jar, GUARDIO_CMD, "change system property " + b);
@@ -839,13 +844,16 @@ public final class Gate {
         }
         guardClass(c, jar);
         String owner = c.getName().replace('.', '/');
-        GateRules.Rule r = GateRules.find(owner, n, null);
-        if (r == null) {
+        GateRules.Rule r = strict && !n.equals("<init>") ? handleRule(c, n) : GateRules.find(owner, n, null);
+        if (r == null && !strict) {
             // a defineClass declared on a plugin's own ClassLoader subclass
             r = GateRules.find("*", n, null);
-            if (r == null || !r.kind().equals("define")) {
+            if (r != null && !r.kind().equals("define")) {
                 return;
             }
+        }
+        if (r == null) {
+            return;
         }
         switch (r.kind()) {
             case "exec", "exec-pb" -> decide(jar, EXEC, "reflective " + c.getName() + "." + n);
@@ -864,12 +872,69 @@ public final class Gate {
                         case "netcl", "addurl" -> decide(jar, NET_CL, what);
                         case "tool", "service" -> decide(jar, DEFINE, what);
                         case "mbean" -> decide(jar, ATTACH, what);
-                        case "sysprop", "sysprops", "stop", "stop-all", "stop-task" -> decide(jar, GUARDIO_CMD, what);
+                        // a handle that calls or makes further methods: those calls would never reach the gate
+                        case "minvoke", "cnew", "unreflect", "bind", "mh-getmethod", "mh-getctor", "xmldecoder" ->
+                                decide(jar, EXEC, what);
+                        case "sysprop", "sysprops", "secman", "stop", "stop-all", "stop-task" ->
+                                decide(jar, GUARDIO_CMD, what);
                         default -> { /* nothing sensitive */ }
                     }
                 }
             }
         }
+    }
+
+    /**
+     * The rule for a method handle on {@code c.n}. The method can be declared by a parent class or an interface, so
+     * those are searched too, and only methods that exist count: a plugin's own "invoke" or "execute" is not a match.
+     */
+    private static GateRules.Rule handleRule(Class<?> c, String n) {
+        try {
+            List<GateRules.Rule> hits = new ArrayList<>();
+            handleRules(c, n, new HashSet<>(), hits);
+            for (GateRules.Rule r : hits) {
+                if (!r.kind().equals("forname") && !r.kind().equals("getmethod")) {
+                    return r;
+                }
+            }
+            return hits.isEmpty() ? null : hits.get(0);
+        } catch (Throwable t) {
+            return GateRules.find(c.getName().replace('.', '/'), n, null); // a type is missing: judge by name alone
+        }
+    }
+
+    private static void handleRules(Class<?> c, String n, Set<Class<?>> done, List<GateRules.Rule> hits) {
+        if (c == null || !done.add(c)) {
+            return;
+        }
+        String owner = c.getName().replace('.', '/');
+        for (Method m : c.getDeclaredMethods()) {
+            if (m.getName().equals(n)) {
+                GateRules.Rule r = GateRules.find(owner, n, descriptor(m));
+                if (r != null) {
+                    hits.add(r);
+                }
+            }
+        }
+        handleRules(c.getSuperclass(), n, done, hits);
+        for (Class<?> i : c.getInterfaces()) {
+            handleRules(i, n, done, hits);
+        }
+    }
+
+    /** Lookup.bind and the java.beans helpers: an object (or, for java.beans, a class) and a method name. */
+    private static void bind(Object target, Object name, String jar) {
+        if (target == null || !(name instanceof String n)) {
+            return;
+        }
+        if (n.indexOf('.') >= 0) {
+            decide(jar, EXEC, "java.beans call chain " + n + " on " + target.getClass().getName());
+            return;
+        }
+        if (target instanceof Class<?> c) {
+            member(c, n.equals("new") ? "<init>" : n, jar, true); // java.beans: a static method or a constructor
+        }
+        member(target.getClass(), n, jar, true);
     }
 
     private static void guardClass(Object cls, String jar) {

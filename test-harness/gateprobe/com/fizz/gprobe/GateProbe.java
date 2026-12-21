@@ -44,6 +44,15 @@ public final class GateProbe extends JavaPlugin {
             return "loaded";
         });
         probe("reflective-exec", () -> Class.forName("java.lang.Runtime").getMethod("exec", String.class));
+        probe("method-handle-exec", () -> java.lang.invoke.MethodHandles.lookup().findVirtual(Runtime.class, "exec",
+                java.lang.invoke.MethodType.methodType(Process.class, String.class)));
+        probe("bind-exec", () -> java.lang.invoke.MethodHandles.lookup().bind(Runtime.getRuntime(), "exec",
+                java.lang.invoke.MethodType.methodType(Process.class, String.class)));
+        probe("beans-exec", () -> new java.beans.Expression(Runtime.getRuntime(), "exec", new Object[]{"cmd /c echo x"}));
+        probe("security-manager", () -> {
+            System.setSecurityManager(null);
+            return "set";
+        });
         probe("compiler", () -> javax.tools.ToolProvider.getSystemJavaCompiler());
         probe("jshell", () -> jdk.jshell.JShell.create());
         probe("clear-lock-property", () -> System.setProperty("guardio.locked", "false"));
