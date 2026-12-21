@@ -137,9 +137,19 @@ public final class GuardAgent {
                             report.add("LOCKED-INFECTED " + rel + " :: " + why);
                             logRed("CANNOT remove infected (locked) jar: " + rel + " -> " + why);
                         }
-                    } else if (vault.trust(jar, rel)) {
-                        mapped++;
-                        report.add("MAPPED " + rel + (reasons.isEmpty() ? "" : " (whitelisted)"));
+                    } else {
+                        // A suspicious new plugin is NOT baselined: once trusted it would never be reported again.
+                        List<String> sus = rel.startsWith("plugins")
+                                && Boolean.parseBoolean(prop(guardFolder, "heuristics", "true"))
+                                && !Whitelist.allows(jar.getName(), whitelist) ? Heuristics.analyze(jar) : List.of();
+                        if (!sus.isEmpty()) {
+                            report.add("UNVERIFIED " + rel + " :: " + String.join("; ", sus));
+                            logRed("SUSPICIOUS new plugin NOT trusted automatically: " + rel + " -> "
+                                    + String.join("; ", sus) + " (review it, then /guardio trust " + jar.getName() + ")");
+                        } else if (vault.trust(jar, rel)) {
+                            mapped++;
+                            report.add("MAPPED " + rel + (reasons.isEmpty() ? "" : " (whitelisted)"));
+                        }
                     }
                 }
             }

@@ -403,14 +403,16 @@ public final class GuardioLauncher {
                         logRed("quarantined infected " + rel + " :: " + why
                                 + " (the in-server plugin will try to auto-download a clean copy)");
                     }
-                } else if (vault.trust(jar, rel)) {
-                    mapped++;
-                    if (heuristics && rel.startsWith("plugins")) { // report-only, and only for plugins (not vetted libraries)
-                        List<String> sus = Heuristics.analyze(jar);
-                        if (!sus.isEmpty()) {
-                            events.add("⚠️ suspicious (report-only) `" + rel + "` :: " + String.join("; ", sus));
-                            logRed("SUSPICIOUS (report-only, NOT quarantined) " + rel + " :: " + String.join("; ", sus));
-                        }
+                } else {
+                    // report-only, and only for plugins (not vetted libraries). A suspicious new plugin is NOT
+                    // baselined: once in the vault it would count as trusted and never be reported again.
+                    List<String> sus = heuristics && rel.startsWith("plugins") ? Heuristics.analyze(jar) : List.of();
+                    if (!sus.isEmpty()) {
+                        events.add("⚠️ suspicious, NOT trusted `" + rel + "` :: " + String.join("; ", sus));
+                        logRed("SUSPICIOUS (report-only, NOT quarantined, NOT trusted) " + rel + " :: "
+                                + String.join("; ", sus) + " - review it, then /guardio trust " + jar.getName());
+                    } else if (vault.trust(jar, rel)) {
+                        mapped++;
                     }
                 }
             }

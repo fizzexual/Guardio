@@ -90,7 +90,8 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
 
     private String updateStatus = "(checking)";
 
-    private final List<Pending> pending = Collections.synchronizedList(new ArrayList<>());
+    private final Set<String> looseReported = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final List<Pending> pending =Collections.synchronizedList(new ArrayList<>());
     private volatile List<ScanResult> lastResults = new ArrayList<>();
     private boolean infectionAtBoot = false;
 
@@ -450,13 +451,33 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                 if (remediate && autoQuarantine) {
                     stageRemediation(jar, rel);
                 }
-            } else if (r.verdict() == ScanResult.Verdict.UNVERIFIED && autoMap && remediate) {
-                if (vault.trust(jar, rel)) {
+            } else if (r.verdict() == ScanResult.Verdict.UNVERIFIED) {
+                // Report BEFORE baselining: a suspicious plugin stays unverified (and keeps being reported) until an
+                // operator trusts it; baselining it first made it "trusted" forever after one warning.
+                List<String> flags = isPlugin && !Whitelist.allows(jar.getName(), whitelist)
+                        ? reportOnly(rel, jar, events) : List.of();
+                if (!flags.isEmpty()) {
+                    getLogger().warning("  NOT trusted automatically: review " + rel + ", then /guardio trust "
+                            + jar.getName());
+                } else if (autoMap && remediate && vault.trust(jar, rel)) {
                     getLogger().info("mapped new jar into vault baseline: " + rel);
                 }
-                if (isPlugin) {
-                    reportOnly(rel, jar, events);
+            }
+        }
+        for (File f : Roots.listLoose(serverRoot, roots, home)) {
+            String rel = Vault.rel(serverRoot, f);
+            List<String> hit = scanner.scanLoose(f);
+            if (!hit.isEmpty() && !JarScanner.unreadableOnly(hit)) {
+                infectionAtBoot = true;
+                getLogger().severe("INFECTED loose file: " + rel + "  ->  " + String.join("; ", hit));
+                if (discordAlert("quarantine")) {
+                    events.add(msg.plain("discord.infected", "rel", rel, "reason", String.join("; ", hit)));
                 }
+                if (remediate && autoQuarantine) {
+                    stageRemediation(f, rel);
+                }
+            } else if (looseReported.add(rel)) {
+                getLogger().warning("loose executable file (not a jar, never loaded as a plugin) - check it: " + rel);
             }
         }
         Honeypot.check(serverRoot, home).forEach(trip -> {
@@ -474,7 +495,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
     }
 
     /** Report-only layers (heuristics + cracked-plugin), never auto-quarantine. */
-    private void reportOnly(String rel, File jar, List<String> events) {
+    private List<String> reportOnly(String rel, File jar, List<String> events) {
         List<String> flags = new ArrayList<>();
         if (heuristicsOn) {
             flags.addAll(Heuristics.analyze(jar));
@@ -488,6 +509,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                 events.add(msg.plain("discord.suspicious", "rel", rel, "reason", String.join("; ", flags)));
             }
         }
+        return flags;
     }
 
     private void changeReport(Map<String, String> current, List<String> events) {

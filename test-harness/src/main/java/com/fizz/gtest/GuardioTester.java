@@ -17,7 +17,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -31,17 +30,19 @@ import java.util.zip.ZipOutputStream;
  * detect each layer, and it registers a listener + a ticking task so you can verify {@code /guardio reload}
  * doesn't double-register.
  *
- * <p>The malware markers ("pluginstatstrack", the backdoor-API token list) are stored Base64-encoded and only
+ * <p>The malware markers ("pluginstatstrack", the backdoor-API token list) are stored XOR-encoded (hex) and only
  * decoded when writing a decoy, so this plugin's own classes stay clean and Guardio won't flag the tester.</p>
  */
 public final class GuardioTester extends JavaPlugin implements CommandExecutor, Listener {
 
-    // Base64 so these strings are NOT literally present in this plugin's bytecode (else Guardio would flag us).
-    private static final String B64_C2 = "cGx1Z2luc3RhdHN0cmFjaw=="; // "pluginstatstrack"
+    // XOR-0x5A hex so these strings are NOT present in this plugin's bytecode in any form Guardio searches
+    // (plain, reversed, upper-case or Base64), else Guardio would flag the tester itself.
+    private static final String B64_C2 = "2a362f3d3334292e3b2e292e283b3931"; // "pluginstatstrack"
     private static final String B64_BAIT =
-            "R3VhcmRpbyBoZXVyaXN0aWMgdGVzdCBiYWl0IChoYXJtbGVzcykuIHJlZnM6IGphdmEvbGFuZy9pbnZva2UvTWV0aG9kSGFuZ"
-          + "GxlcyBkZWZpbmVDbGFzcyBqYXZhL25ldC9VUkxDbGFzc0xvYWRlciBqYXZhL25ldC9VUkwgb3BlblN0cmVhbSBqYXZhL2xhbm"
-          + "cvUnVudGltZSBleGVjIGphdmEvbGFuZy9Qcm9jZXNzQnVpbGRlcg==";
+            "1d2f3b283e33357a323f2f2833292e33397a2e3f292e7a383b332e7a72323b2837363f292973747a283f3c29607a303b"
+          + "2c3b75363b343d7533342c35313f75173f2e32353e123b343e363f297a3e3f3c33343f19363b29297a303b2c3b75343f"
+          + "2e750f081619363b292916353b3e3f287a303b2c3b75343f2e750f08167a352a3f34092e283f3b377a303b2c3b75363b"
+          + "343d75082f342e33373f7a3f223f397a303b2c3b75363b343d750a2835393f2929182f33363e3f28";
 
     @Override
     public void onEnable() {
@@ -202,8 +203,12 @@ public final class GuardioTester extends JavaPlugin implements CommandExecutor, 
         return s.getBytes(StandardCharsets.UTF_8);
     }
 
-    private static String dec(String b64) {
-        return new String(Base64.getDecoder().decode(b64), StandardCharsets.UTF_8);
+    private static String dec(String hex) {
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) (Integer.parseInt(hex.substring(2 * i, 2 * i + 2), 16) ^ 0x5A);
+        }
+        return new String(out, StandardCharsets.UTF_8);
     }
 
     private static String sha256(File f) throws Exception {
