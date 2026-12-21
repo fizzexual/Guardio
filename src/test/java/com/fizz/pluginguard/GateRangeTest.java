@@ -99,6 +99,55 @@ public final class GateRangeTest {
                     PaperReflectionHolder.findVirtual(MethodHandles.lookup(), String.class, "length", MethodType.methodType(int.class));
                     return "ok"; }
             }
+            //FILE fx3/Handles.java
+            package fx3;
+            import java.lang.invoke.MethodHandle;
+            import java.lang.invoke.MethodHandles;
+            import java.lang.invoke.MethodType;
+            public class Handles {
+                static final MethodType EXEC = MethodType.methodType(Process.class, String.class);
+                public static class Bean extends javax.management.StandardMBean {
+                    public Bean() throws Exception { super(Runnable.class, false); } }
+                public static class Loader extends java.net.URLClassLoader {
+                    public Loader() { super(new java.net.URL[0]); } }
+                public static class Kt { public Object invoke(Object x) { return "kt"; } public void execute(Runnable r) { r.run(); } }
+                public static Object bindExec() throws Throwable {
+                    return MethodHandles.lookup().bind(Runtime.getRuntime(), "exec", EXEC); }
+                public static Object bindStart() throws Throwable {
+                    return MethodHandles.lookup().bind(new ProcessBuilder("x"), "start", MethodType.methodType(Process.class)); }
+                interface Bind { MethodHandle on(MethodHandles.Lookup l, Object o, String n, MethodType t) throws Exception; }
+                public static Object bindRef() throws Throwable {
+                    Bind b = MethodHandles.Lookup::bind;
+                    return b.on(MethodHandles.lookup(), Runtime.getRuntime(), "exec", EXEC); }
+                public static Object subclassDelete() throws Throwable {
+                    java.io.File f = new java.io.File("x") { };
+                    return MethodHandles.lookup().findVirtual(f.getClass(), "delete", MethodType.methodType(boolean.class)); }
+                public static Object invokeHandle() throws Throwable {
+                    MethodHandle h = MethodHandles.lookup().findVirtual(java.lang.reflect.Method.class, "invoke",
+                            MethodType.methodType(Object.class, Object.class, Object[].class));
+                    for (java.lang.reflect.Method m : Runtime.class.getMethods()) {
+                        if (m.getName().equals("availableProcessors")) { return h.invoke(m, Runtime.getRuntime(), new Object[0]); } }
+                    return null; }
+                public static Object expression() throws Throwable {
+                    return new java.beans.Expression(Runtime.getRuntime(), "exec", new Object[]{"x"}); }
+                public static Object statement() throws Throwable {
+                    return new java.beans.Statement(new ProcessBuilder("x"), "start", new Object[0]); }
+                public static Object expressionStatic() throws Throwable {
+                    return new java.beans.Expression(System.class, "setProperty", new Object[]{"guardio.locked", "false"}); }
+                public static Object eventHandler() throws Throwable {
+                    return java.beans.EventHandler.create(Runnable.class, new ProcessBuilder("x"), "start"); }
+                public static Object xmlDecoder() throws Throwable {
+                    return new java.beans.XMLDecoder(new java.io.ByteArrayInputStream(new byte[0])); }
+                public static Object harmless() throws Throwable {
+                    MethodHandles.Lookup l = MethodHandles.lookup();
+                    l.bind("abc", "length", MethodType.methodType(int.class));
+                    l.findVirtual(Kt.class, "invoke", MethodType.methodType(Object.class, Object.class));
+                    l.findVirtual(Kt.class, "execute", MethodType.methodType(void.class, Runnable.class));
+                    l.bind(new Kt(), "invoke", MethodType.methodType(Object.class, Object.class));
+                    l.bind(new java.util.HashMap<>(), "put", MethodType.methodType(Object.class, Object.class, Object.class));
+                    new java.beans.Expression("abc", "length", new Object[0]).getValue();
+                    return "ok"; }
+            }
             //FILE fx3/Secman.java
             package fx3;
             @SuppressWarnings("removal")
@@ -144,11 +193,67 @@ public final class GateRangeTest {
 
         paperReflection();
         securityManager();
+        handles();
+        gateMustStart();
         newerClassFiles();
         rules();
 
         System.out.println("GateRangeTest: " + pass + " passed, " + fail + " failed");
         System.exit(fail == 0 ? 0 : 1);
+    }
+
+    /** Handles and JDK helpers that reach a watched method without a call the gate would see. */
+    private static void handles() throws Exception {
+        Class<?> h = load("fx3.Handles");
+        blocked(() -> call(h, "bindExec"), "exec", "Lookup.bind(Runtime.exec)");
+        blocked(() -> call(h, "bindStart"), "exec", "Lookup.bind(ProcessBuilder.start)");
+        blocked(() -> call(h, "bindRef"), "exec", "Lookup::bind as a method reference");
+        blocked(() -> call(h, "subclassDelete"), "jar-write", "handle for File.delete looked up on a subclass");
+        blocked(() -> call(h, "invokeHandle"), "exec", "handle for Method.invoke");
+        blocked(() -> call(h, "expression"), "exec", "java.beans.Expression(Runtime.exec)");
+        blocked(() -> call(h, "statement"), "exec", "java.beans.Statement(ProcessBuilder.start)");
+        blocked(() -> call(h, "expressionStatic"), "guardio-command", "java.beans.Expression on a static method");
+        blocked(() -> call(h, "eventHandler"), "exec", "java.beans.EventHandler(ProcessBuilder.start)");
+        blocked(() -> call(h, "xmlDecoder"), "exec", "java.beans.XMLDecoder");
+        runs(() -> call(h, "harmless"), "harmless handles, also for methods named invoke and execute");
+        check(GateRules.find("org/bukkit/craftbukkit/v1_19_R3/scheduler/CraftTask", "cancel", "()V") != null
+                && GateRules.find("org/bukkit/plugin/SimpleServicesManager", "unregister", "(Ljava/lang/Object;)V") != null,
+                "calls compiled against the server's own task and service classes are watched");
+    }
+
+    /** A server whose gate cannot be installed must not start, unless the owner set fail-closed=false. */
+    private static void gateMustStart() throws Exception {
+        Path code = Path.of(GuardAgent.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        Path agent = work.resolve("agent.jar");
+        java.util.jar.Manifest mf = new java.util.jar.Manifest();
+        mf.getMainAttributes().putValue("Manifest-Version", "1.0");
+        mf.getMainAttributes().putValue("Premain-Class", "com.fizz.pluginguard.GuardAgent");
+        try (var out = new java.util.jar.JarOutputStream(Files.newOutputStream(agent), mf); var files = Files.walk(code)) {
+            for (Path f : files.filter(Files::isRegularFile).toList()) {
+                out.putNextEntry(new java.util.zip.ZipEntry(code.relativize(f).toString().replace('\\', '/')));
+                Files.copy(f, out);
+            }
+        }
+        Path main = work.resolve("main");
+        compile("//FILE Srv.java\npublic class Srv { public static void main(String[] a) { System.out.println(\"SERVER RAN\"); } }\n", main, null);
+        for (String[] c : new String[][]{{"ok", "", "0"}, {"broken", "", "4"}, {"broken2", "fail-closed=false\n", "0"},
+                {"off", "runtime-gate=off\n", "0"}}) {
+            Path root = work.resolve("start-" + c[0]);
+            Files.createDirectories(root.resolve("plugins"));
+            Files.createDirectories(root.resolve("guardio"));
+            Files.writeString(root.resolve("guardio/guardio.properties"), "threat-feed-url=off\n" + c[1]);
+            if (!c[0].equals("ok")) {
+                Files.createDirectories(root.resolve("guardio/gate-rt.jar/in-the-way")); // the runtime cannot be written
+            }
+            Process p = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-Duser.home=" + root, "-javaagent:" + agent + "=" + root, "-cp", main.toString(), "Srv")
+                    .redirectErrorStream(true).start();
+            String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            int code2 = p.waitFor();
+            boolean ran = out.contains("SERVER RAN");
+            check(code2 == Integer.parseInt(c[2]) && ran == (code2 == 0), "gate start '" + c[0] + "': exit " + code2
+                    + ", server ran: " + ran + (code2 == Integer.parseInt(c[2]) ? "" : "\n" + out));
+        }
     }
 
     /** Paper 1.20.5 - 1.21.x: what a plugin's reflective calls look like by the time the gate sees them. */

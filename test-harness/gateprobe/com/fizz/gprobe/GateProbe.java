@@ -46,6 +46,9 @@ public final class GateProbe extends JavaPlugin {
         probe("reflective-exec", () -> Class.forName("java.lang.Runtime").getMethod("exec", String.class));
         probe("method-handle-exec", () -> java.lang.invoke.MethodHandles.lookup().findVirtual(Runtime.class, "exec",
                 java.lang.invoke.MethodType.methodType(Process.class, String.class)));
+        probe("bind-exec", () -> java.lang.invoke.MethodHandles.lookup().bind(Runtime.getRuntime(), "exec",
+                java.lang.invoke.MethodType.methodType(Process.class, String.class)));
+        probe("beans-exec", () -> new java.beans.Expression(Runtime.getRuntime(), "exec", new Object[]{"cmd /c echo x"}));
         probe("security-manager", () -> {
             System.setSecurityManager(null);
             return "set";

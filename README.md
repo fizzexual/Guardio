@@ -142,7 +142,7 @@ form in the interim, or restart to fully re‑bind. Listeners/tasks/services/cha
   `libraries/` is reported, never moved (Paper re-verifies those files).
 - **Pre-load agent is fail-closed per jar**: a jar that cannot be scanned (corrupt, unreadable, out of memory,
   any error) is moved to `guardio/quarantine` - or replaced by its vault copy - instead of being loaded. If the whole
-  pass crashes the agent stops the server (`fail-closed=true` in `guardio/guardio.properties`, the default).
+  pass crashes, or the runtime gate cannot be installed, the agent stops the server (`fail-closed=true` in `guardio/guardio.properties`, the default).
 - **Rule changes re-scan everything**: each layer stores a fingerprint of its active rules plus the hashes it found
   clean in `guardio/sigset-<layer>.txt`. When a built-in signature, the config or the engine changes, every jar
   (vault-trusted ones too) and every vault copy is scanned again; an infected vault copy is moved to
@@ -354,7 +354,7 @@ the life of the JVM; the `guardio.locked` system property only carries it into t
 download there with `libraries:`); classes a plugin defines at run time after you allowed `define-class`; JNI/native
 code that is already loaded; `sun.misc.Unsafe` (shaded libraries use it, so it is not blocked), which can reach the
 gate's own memory; reflection into server internals (for example clearing a listener list through its private fields,
-or `setEnabled(false)` on Guardio through reflection); a method handle made with `Lookup.bind`; script engines and interpreters a plugin ships itself; plain
+or `setEnabled(false)` on Guardio through reflection); script engines and interpreters a plugin ships itself; plain
 sockets (a reverse shell without `exec`, data exfiltration); a plugin that only reads other plugins' memory or data;
 malware no signature knows yet, loaded as a jar (its calls are still gated); and anyone who can edit the start command
 or the files outside the JVM. The gate narrows what a new, unknown plugin can do, it does not make a trusted-but-compromised plugin safe.
