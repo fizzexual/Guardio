@@ -68,7 +68,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
     private boolean autoMap;
     private boolean autoDownload;
     private boolean alertOps;
-    private boolean shutdownOnInfection;
+    private LiveResponse.Mode onInfection;
     private boolean heuristicsOn;
     private boolean detectCracked;
     private boolean honeypotOn;
@@ -93,10 +93,12 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
     private final Set<String> looseReported = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final List<Pending> pending =Collections.synchronizedList(new ArrayList<>());
     private volatile List<ScanResult> lastResults = new ArrayList<>();
-    private boolean infectionAtBoot = false;
+    private final java.util.Queue<LiveResponse.Hit> responseQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final Set<String> responseNoted = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private boolean shuttingDown;
+    private SigSet sigset;
 
     private ExecutorService scanExecutor;
-    private final Map<String, String> shaCache = new HashMap<>(); // path|mtime|size -> sha (executor-thread only)
     private Map<String, String> prevSnapshot = new HashMap<>();    // rel -> sha, from the previous scan
     private FileWatcher watcher;
     private DownloadServer downloadServer;
@@ -117,14 +119,17 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
 
         this.vault = new Vault(home);
         this.scanner = new JarScanner(c.getStringList("signatures.entry"), c.getStringList("signatures.content"));
-        this.roots = c.getStringList("scanning.roots").isEmpty() ? Roots.DEFAULTS : c.getStringList("scanning.roots");
+        this.roots = Roots.effective(c.getStringList("scanning.roots"));
         this.whitelist = Whitelist.load(home);
         this.autoQuarantine = c.getBoolean("response.auto-quarantine", true);
         this.autoRestore = c.getBoolean("response.auto-restore", true);
         this.autoMap = c.getBoolean("response.auto-map", true);
         this.autoDownload = c.getBoolean("heal.auto-download", true);
         this.alertOps = c.getBoolean("general.alert-ops", true);
-        this.shutdownOnInfection = c.getBoolean("response.shutdown-on-infection", false);
+        // on-infection: disable (default) | shutdown | report. The old shutdown-on-infection flag still means shutdown.
+        this.onInfection = LiveResponse.Mode.parse(c.getString("response.on-infection", null),
+                c.getBoolean("response.shutdown-on-infection", false) ? LiveResponse.Mode.SHUTDOWN
+                        : LiveResponse.Mode.DISABLE);
         this.heuristicsOn = c.getBoolean("scanning.heuristics", true);
         this.detectCracked = c.getBoolean("scanning.detect-cracked", true);
         this.honeypotOn = c.getBoolean("scanning.honeypot", true);
@@ -158,7 +163,17 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         });
         this.prevSnapshot = loadSnapshot();
         if (honeypotOn) {
-            Honeypot.deploy(serverRoot, home);
+            // deploys once; later boots only re-create MISSING canaries and report what was tripped meanwhile
+            for (String trip : Honeypot.ensureDeployed(serverRoot, home)) {
+                getLogger().severe("HONEYPOT: " + trip + " (while the server was down or before this boot)");
+            }
+        }
+        this.sigset = SigSet.load(home, "plugin", scanner);
+        if (sigset.changed()) {
+            getLogger().warning("signature set changed - re-scanning every jar and every vault copy.");
+            for (String bad : SigSet.rescanVault(vault, scanner, home, whitelist)) {
+                getLogger().severe("vault copy now matches a signature, removed from the baseline: " + bad);
+            }
         }
 
         this.remediateHook = new Thread(this::applyPending, "Guardio-remediate");
@@ -222,10 +237,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         if (config.getBoolean("general.update-check", true)) {
             Bukkit.getScheduler().runTaskAsynchronously(this, this::checkUpdate);
         }
-        if (infectionAtBoot && shutdownOnInfection) {
-            getLogger().severe("shutdown-on-infection is ON and infection was found — stopping the server.");
-            Bukkit.shutdown();
-        }
+        scheduleResponse(); // act on anything the load-time scan found, once every plugin is enabled (next tick)
     }
 
     @Override
@@ -370,45 +382,28 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         });
     }
 
-    /** SHA-256 with an incremental cache keyed by path+mtime+size, so unchanged jars aren't re-hashed. */
-    private String cachedSha(File f) {
-        String key = f.getPath() + "|" + f.lastModified() + "|" + f.length();
-        String cached = shaCache.get(key);
-        if (cached != null) {
-            return cached;
-        }
-        String sha = Hashing.sha256(f);
-        if (sha != null) {
-            shaCache.put(key, sha);
-        }
-        return sha;
-    }
-
     private List<ScanResult> runScan(boolean remediate) {
         List<ScanResult> results = new ArrayList<>();
         List<String> events = new ArrayList<>();
         Map<String, String> snapshot = new LinkedHashMap<>();
         for (File jar : Roots.listJars(serverRoot, roots, home)) {
             String rel = Vault.rel(serverRoot, jar);
-            List<String> sigReasons = scanner.scan(jar);
-            if (JarScanner.unreadableOnly(sigReasons)) {
-                // transient lock / IO error — could NOT read it; do not treat as malware. Skip this scan.
-                getLogger().warning("could not read " + rel + " (" + sigReasons.get(0) + ") — skipped this scan");
-                String prevSha = prevSnapshot.get(rel);
-                if (prevSha != null) {
-                    snapshot.put(rel, prevSha); // keep the prior entry so the change report isn't skewed
-                }
-                continue;
+            Roots.Tier tier = Roots.tier(rel);
+            boolean planned = tier == Roots.Tier.PLUGIN; // vault + heuristics policy; the other tiers are signature/feed only
+            // Always hashed fresh (a same-size/same-mtime swap must not hide behind a cache). Scanned unless these
+            // exact bytes were already scanned clean with the CURRENT rules; a jar that cannot be scanned (unreadable,
+            // corrupt, out of memory) comes back as a hit - fail closed, never "skipped this scan".
+            String sha = Hashing.sha256(jar);
+            List<String> sigReasons = sigset.isClean(sha) ? List.of() : ScanGate.strict(scanner, jar, 4, 750);
+            if (sigReasons.isEmpty()) {
+                sigset.markClean(sha);
             }
-            boolean inVault = vault.has(rel);
-            // Vaulted jars are always hashed FRESH (the incremental cache could otherwise return a stale hash
-            // for a same-size/same-mtime swap); only not-yet-mapped jars use the cache.
-            String sha = inVault ? Hashing.sha256(jar) : cachedSha(jar);
+            boolean inVault = planned && vault.has(rel);
             if (sha != null) {
                 snapshot.put(rel, sha);
             }
             boolean feedHit = threatFeed != null && threatFeed.contains(sha);
-            boolean isPlugin = rel.startsWith("plugins");
+            boolean isPlugin = planned && rel.startsWith("plugins");
             boolean allowlistBlock = allowlistOnly && isPlugin && !inVault && !feedHit && sigReasons.isEmpty()
                     && !Whitelist.allows(jar.getName(), whitelist);
 
@@ -438,11 +433,30 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                 hashMatch = true; // treat as trusted against the refreshed baseline (don't flag your own rebuild)
             }
 
+            if (!planned) {
+                // libraries/ (reported only, never moved), cache/, versions/ and plugins/.paper-remapped/ (Paper
+                // rebuilds them, so a hit is quarantined): no vault copy, no heuristics.
+                ScanResult er = new ScanResult(jar, sha, sigHit, true, true, reasons);
+                results.add(er);
+                if (sigHit) {
+                    String what = String.join("; ", reasons);
+                    getLogger().severe("INFECTED " + (tier == Roots.Tier.LIBRARY ? "library (report only, NOT moved)" : "derived jar")
+                            + ": " + rel + "  ->  " + what);
+                    if (discordAlert("quarantine")) {
+                        events.add(msg.plain("discord.infected", "rel", rel, "reason", what));
+                    }
+                    if (tier == Roots.Tier.DERIVED && remediate && autoQuarantine) {
+                        stageRemediation(jar, rel);
+                    }
+                    responseQueue.add(new LiveResponse.Hit(jar, rel, sha, what, tier));
+                }
+                continue;
+            }
+
             ScanResult r = new ScanResult(jar, sha, sigHit, inVault, hashMatch, reasons);
             results.add(r);
 
             if (r.verdict() == ScanResult.Verdict.INFECTED) {
-                infectionAtBoot = true;
                 String what = sigHit ? String.join("; ", reasons) : "integrity: hash differs from trusted vault copy";
                 getLogger().severe("INFECTED: " + rel + "  ->  " + what);
                 if (discordAlert("quarantine")) {
@@ -451,6 +465,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                 if (remediate && autoQuarantine) {
                     stageRemediation(jar, rel);
                 }
+                responseQueue.add(new LiveResponse.Hit(jar, rel, sha, what, tier)); // act now, not at the next boot
             } else if (r.verdict() == ScanResult.Verdict.UNVERIFIED) {
                 // Report BEFORE baselining: a suspicious plugin stays unverified (and keeps being reported) until an
                 // operator trusts it; baselining it first made it "trusted" forever after one warning.
@@ -468,7 +483,6 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
             String rel = Vault.rel(serverRoot, f);
             List<String> hit = scanner.scanLoose(f);
             if (!hit.isEmpty() && !JarScanner.unreadableOnly(hit)) {
-                infectionAtBoot = true;
                 getLogger().severe("INFECTED loose file: " + rel + "  ->  " + String.join("; ", hit));
                 if (discordAlert("quarantine")) {
                     events.add(msg.plain("discord.infected", "rel", rel, "reason", String.join("; ", hit)));
@@ -487,11 +501,93 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
             }
         });
         changeReport(snapshot, events);
+        sigset.save();
         saveSnapshot(snapshot);
         prevSnapshot = snapshot;
         writeReports(results);
         notify("scan", events);
+        scheduleResponse();
         return results;
+    }
+
+    // ---- Live response (act at once, never wait for the next boot) -----------
+
+    private void scheduleResponse() {
+        if (responseQueue.isEmpty() || !isEnabled()) {
+            return; // at load time nothing is enabled yet: onEnable schedules it
+        }
+        try {
+            Bukkit.getScheduler().runTask(this, this::drainResponses);
+        } catch (RuntimeException ignored) {
+            // plugin is being disabled
+        }
+    }
+
+    /** Main thread. Disables the loaded plugins that run an infected jar, alerts, and stops the server if asked. */
+    private void drainResponses() {
+        List<LiveResponse.Hit> hits = new ArrayList<>();
+        for (LiveResponse.Hit h = responseQueue.poll(); h != null; h = responseQueue.poll()) {
+            hits.add(h);
+        }
+        List<String> alerts = new ArrayList<>();
+        boolean any = false;
+        for (LiveResponse.Hit hit : hits) {
+            any = true;
+            String key = hit.rel() + "|" + hit.sha();
+            if (onInfection == LiveResponse.Mode.REPORT || hit.tier() == Roots.Tier.LIBRARY) {
+                if (responseNoted.add(key)) {
+                    String line = hit.tier() == Roots.Tier.LIBRARY
+                            ? "INFECTED library " + hit.rel() + " - not moved (Paper's own file); delete it so Paper downloads a clean copy."
+                            : "INFECTED " + hit.rel() + " - on-infection=report, so it is left running.";
+                    getLogger().severe(line);
+                    alerts.add("🛑 " + line + " :: " + hit.why());
+                }
+                continue;
+            }
+            LiveResponse.Outcome o = LiveResponse.disable(this, hit);
+            if (!o.disabled().isEmpty()) {
+                String line = "LIVE RESPONSE: disabled " + String.join(", ", o.disabled()) + " NOW (" + hit.rel()
+                        + " is infected: " + hit.why() + "); " + o.threadsInterrupted()
+                        + " thread(s) of it interrupted; the jar is quarantined at shutdown.";
+                getLogger().severe(line);
+                alerts.add("🔌 " + line);
+                if (alertOps) {
+                    alertOps(ChatColor.translateAlternateColorCodes('&', "&c" + line));
+                }
+            }
+            if (!o.stillEnabled().isEmpty()) {
+                String line = "could NOT disable " + String.join(", ", o.stillEnabled()) + " (" + hit.rel()
+                        + ") - stop the server.";
+                getLogger().severe(line);
+                alerts.add("🛑 " + line);
+            }
+            if (o.disabled().isEmpty() && o.stillEnabled().isEmpty() && responseNoted.add(key)) {
+                getLogger().warning("infected jar " + hit.rel() + " is not running as a plugin right now; it is staged"
+                        + " for quarantine (" + hit.why() + ")");
+            }
+        }
+        if (!any) {
+            return;
+        }
+        boolean stop = onInfection == LiveResponse.Mode.SHUTDOWN && !shuttingDown;
+        if (stop) {
+            shuttingDown = true;
+            getLogger().severe("on-infection=shutdown: stopping the server after the alert.");
+        }
+        boolean send = !alerts.isEmpty() && discordAlert("quarantine");
+        if (stop) {
+            Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                try {
+                    if (send) {
+                        discordSend("live-response", alerts);
+                    }
+                } finally {
+                    Bukkit.getScheduler().runTask(this, Bukkit::shutdown);
+                }
+            });
+        } else if (send) {
+            notify("live-response", alerts);
+        }
     }
 
     /** Report-only layers (heuristics + cracked-plugin), never auto-quarantine. */

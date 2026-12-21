@@ -303,34 +303,38 @@ public final class GuardioLauncher {
         if (serverJar != null) {
             String sha = Hashing.sha256(serverJar);
             boolean missing = !serverJar.isFile();
-            List<String> sr = missing ? List.of() : scanner.scan(serverJar);
-            if (!missing && JarScanner.unreadableOnly(sr)) {
-                // transient read error - do NOT treat a clean server jar as infected + replace it.
-                logRed("server jar " + serverJarName + " could not be read (" + sr.get(0) + ") - skipping heal this boot.");
-            } else {
-                boolean infected = !missing && (!sr.isEmpty() || feed.contains(sha));
-                boolean tampered = !missing && vault.has(serverJarName)
-                        && (sha == null || !sha.equals(vault.hash(serverJarName)));
-                if (missing || infected || tampered) {
-                    logRed("server jar " + serverJarName + (missing ? " is MISSING"
-                            : infected ? " is INFECTED" : " was MODIFIED (differs from the trusted copy)")
-                            + " - downloading a clean copy from " + serverJarUrl);
-                    if (downloadVerify(serverJarUrl, serverJar, scanner, quarantine, serverJarName)) {
-                        vault.trust(serverJar, serverJarName);
-                        healed++;
-                        events.add("✅ healed server jar `" + serverJarName + "` from the official source");
-                        logGrn("healed server jar from " + serverJarUrl);
-                    } else {
-                        logRed("FAILED to heal the server jar - set a correct 'server-jar-url' in guardio.properties. "
-                                + "Refusing to launch a missing/infected server jar.");
-                        Notifier.send(webhook, "🛑 **Guardio / " + serverName + "**: server jar `"
-                                + serverJarName + "` is bad and could not be healed - refusing to start.");
-                        System.exit(2);
-                    }
-                } else if (!vault.has(serverJarName)) {
-                    vault.trust(serverJar, serverJarName); // first-time baseline of the server jar
-                    mapped++;
+            List<String> sr = missing ? List.of() : ScanGate.strict(scanner, serverJar);
+            boolean infected = !missing && (!sr.isEmpty() || feed.contains(sha));
+            boolean tampered = !missing && vault.has(serverJarName)
+                    && (sha == null || !sha.equals(vault.hash(serverJarName)));
+            if (missing || infected || tampered) {
+                logRed("server jar " + serverJarName + (missing ? " is MISSING"
+                        : infected ? " is INFECTED" : " was MODIFIED (differs from the trusted copy)")
+                        + " - downloading a clean copy from " + serverJarUrl);
+                if (downloadVerify(serverJarUrl, serverJar, scanner, quarantine, serverJarName)) {
+                    vault.trust(serverJar, serverJarName);
+                    healed++;
+                    events.add("✅ healed server jar `" + serverJarName + "` from the official source");
+                    logGrn("healed server jar from " + serverJarUrl);
+                } else {
+                    logRed("FAILED to heal the server jar - set a correct 'server-jar-url' in guardio.properties. "
+                            + "Refusing to launch a missing/infected server jar.");
+                    Notifier.send(webhook, "🛑 **Guardio / " + serverName + "**: server jar `"
+                            + serverJarName + "` is bad and could not be healed - refusing to start.");
+                    System.exit(2);
                 }
+            } else if (!vault.has(serverJarName)) {
+                vault.trust(serverJar, serverJarName); // first-time baseline of the server jar
+                mapped++;
+            }
+        }
+
+        SigSet sigset = SigSet.load(guardFolder, "launcher", scanner);
+        if (sigset.changed()) {
+            logRed("signature set changed - re-scanning every jar and every vault copy.");
+            for (String bad : SigSet.rescanVault(vault, scanner, guardFolder, List.of())) {
+                logRed("vault copy now matches a signature, removed from the baseline: " + bad);
+                events.add("🛑 vault copy flagged by the new rules: " + bad);
             }
         }
 
@@ -340,83 +344,126 @@ public final class GuardioLauncher {
                 continue;
             }
             String rel = Vault.rel(serverRoot, jar);
-            String sha = Hashing.sha256(jar);
-            if (feed.contains(sha)) {
-                // a known-malware hash is authoritative - quarantine even if this jar was previously mapped/trusted
-                File trusted = TrustedBackups.find(guardFolder, null, jar.getName(), scanner);
-                if (trusted != null && quarantineFile(jar, rel, quarantine) && copy(trusted, jar)) {
-                    vault.trust(jar, rel);
-                    restored++;
-                    events.add("♻️ restored `" + rel + "` from a trusted/ backup (was a known-malware hash)");
-                    logGrn("restored " + rel + " from a trusted backup (known-malware hash)");
-                } else if (quarantineFile(jar, rel, quarantine)) {
-                    blocked++;
-                    events.add("🛑 quarantined `" + rel + "` :: known-malware hash (threat feed)");
-                    logRed("quarantined " + rel + " :: known-malware hash (threat feed)");
+            String shaForFail = null;
+            try {
+                String sha = Hashing.sha256(jar);
+                shaForFail = sha;
+                if (sha == null) {
+                    throw new IOException("could not read/hash the file");
                 }
-                continue;
-            }
-            if (vault.has(rel)) {
-                if (sha != null && sha.equals(vault.hash(rel))) {
-                    continue;
-                }
-                // Developer plugin the operator rebuilds themselves: update the baseline instead of reverting
-                // it, as long as it carries no malware signature (a feed hit was already handled above).
-                if (DevPlugins.matches(jar.getName(), devPlugins)) {
-                    List<String> dr = scanner.scan(jar);
-                    if (JarScanner.unreadableOnly(dr)) {
-                        logRed("could not read dev-plugin " + rel + " - skipped this scan");
+                Roots.Tier tier = Roots.tier(rel);
+                if (tier == Roots.Tier.LIBRARY || tier == Roots.Tier.DERIVED) {
+                    // libraries/, cache/, versions/, plugins/.paper-remapped/: signature + feed only, no heuristics, no vault
+                    if (sigset.isClean(sha)) {
                         continue;
                     }
-                    if (dr.isEmpty()) {
-                        vault.trust(jar, rel);
-                        mapped++;
-                        events.add("🔧 dev-plugin `" + rel + "` updated -> re-baselined");
-                        logGrn("dev-plugin updated -> re-baselined: " + rel);
-                        continue;
+                    List<String> er = feed.contains(sha) ? List.of("known-malware hash (threat feed)")
+                            : ScanGate.strict(scanner, jar);
+                    if (er.isEmpty()) {
+                        sigset.markClean(sha);
+                    } else if (tier == Roots.Tier.LIBRARY) {
+                        events.add("🛑 INFECTED library `" + rel + "` (report only): " + String.join("; ", er));
+                        logRed("INFECTED library (report only, NOT moved - Paper's own file): " + rel + " :: "
+                                + String.join("; ", er) + " - delete it so Paper downloads a clean copy.");
+                    } else if (quarantineFile(jar, rel, quarantine)) {
+                        blocked++;
+                        events.add("🛑 quarantined `" + rel + "` :: " + String.join("; ", er));
+                        logRed("quarantined " + rel + " :: " + String.join("; ", er) + " (Paper rebuilds it)");
                     }
-                    // else: the dev build actually tripped a signature - fall through and quarantine it.
-                }
-                if (quarantineFile(jar, rel, quarantine) && copy(vault.file(rel), jar)) {
-                    restored++;
-                    events.add("♻️ restored `" + rel + "` (differed from the trusted copy)");
-                    logRed("restored " + rel + " (differed from mapped copy)");
-                }
-            } else {
-                List<String> sigReasons = scanner.scan(jar);
-                if (JarScanner.unreadableOnly(sigReasons)) {
-                    logRed("could not read " + rel + " (" + sigReasons.get(0) + ") - skipped this scan");
                     continue;
                 }
-                boolean infected = !sigReasons.isEmpty();
-                if (infected) {
-                    String why = String.join("; ", sigReasons);
+                if (feed.contains(sha)) {
+                    // a known-malware hash is authoritative - quarantine even if this jar was previously mapped/trusted
                     File trusted = TrustedBackups.find(guardFolder, null, jar.getName(), scanner);
                     if (trusted != null && quarantineFile(jar, rel, quarantine) && copy(trusted, jar)) {
                         vault.trust(jar, rel);
                         restored++;
-                        events.add("♻️ restored infected `" + rel + "` from a trusted/ backup");
-                        logGrn("restored infected " + rel + " from a trusted backup");
+                        events.add("♻️ restored `" + rel + "` from a trusted/ backup (was a known-malware hash)");
+                        logGrn("restored " + rel + " from a trusted backup (known-malware hash)");
                     } else if (quarantineFile(jar, rel, quarantine)) {
                         blocked++;
-                        events.add("🛑 quarantined infected `" + rel + "` :: " + why);
-                        logRed("quarantined infected " + rel + " :: " + why
-                                + " (the in-server plugin will try to auto-download a clean copy)");
+                        events.add("🛑 quarantined `" + rel + "` :: known-malware hash (threat feed)");
+                        logRed("quarantined " + rel + " :: known-malware hash (threat feed)");
+                    }
+                    continue;
+                }
+                if (vault.has(rel) && sha.equals(vault.hash(rel))) {
+                    if (sigset.isClean(sha)) {
+                        continue; // same bytes, already scanned clean with the current rules
+                    }
+                    if (ScanGate.strict(scanner, jar).isEmpty()) {
+                        sigset.markClean(sha);
+                        continue;
+                    }
+                    // trusted earlier, flagged by the current rules: drop the vault copy, handle as a new infected jar
+                    vault.evict(rel, new File(guardFolder, "quarantine-vault/" + rel + "." + System.currentTimeMillis() + ".infected"));
+                }
+                if (vault.has(rel)) {
+                    // Developer plugin the operator rebuilds themselves: update the baseline instead of reverting
+                    // it, as long as it carries no malware signature (a feed hit was already handled above).
+                    if (DevPlugins.matches(jar.getName(), devPlugins)) {
+                        List<String> dr = ScanGate.strict(scanner, jar);
+                        if (dr.isEmpty()) {
+                            vault.trust(jar, rel);
+                            sigset.markClean(sha);
+                            mapped++;
+                            events.add("🔧 dev-plugin `" + rel + "` updated -> re-baselined");
+                            logGrn("dev-plugin updated -> re-baselined: " + rel);
+                            continue;
+                        }
+                        // else: the dev build actually tripped a signature - fall through and quarantine it.
+                    }
+                    if (quarantineFile(jar, rel, quarantine) && copy(vault.file(rel), jar)) {
+                        restored++;
+                        events.add("♻️ restored `" + rel + "` (differed from the trusted copy)");
+                        logRed("restored " + rel + " (differed from mapped copy)");
                     }
                 } else {
-                    // report-only, and only for plugins (not vetted libraries). A suspicious new plugin is NOT
-                    // baselined: once in the vault it would count as trusted and never be reported again.
-                    List<String> sus = heuristics && rel.startsWith("plugins") ? Heuristics.analyze(jar) : List.of();
-                    if (!sus.isEmpty()) {
-                        events.add("⚠️ suspicious, NOT trusted `" + rel + "` :: " + String.join("; ", sus));
-                        logRed("SUSPICIOUS (report-only, NOT quarantined, NOT trusted) " + rel + " :: "
-                                + String.join("; ", sus) + " - review it, then /guardio trust " + jar.getName());
-                    } else if (vault.trust(jar, rel)) {
-                        mapped++;
+                    List<String> sigReasons = ScanGate.strict(scanner, jar);
+                    boolean infected = !sigReasons.isEmpty();
+                    if (infected) {
+                        String why = String.join("; ", sigReasons);
+                        File trusted = TrustedBackups.find(guardFolder, null, jar.getName(), scanner);
+                        if (trusted != null && quarantineFile(jar, rel, quarantine) && copy(trusted, jar)) {
+                            vault.trust(jar, rel);
+                            restored++;
+                            events.add("♻️ restored infected `" + rel + "` from a trusted/ backup");
+                            logGrn("restored infected " + rel + " from a trusted backup");
+                        } else if (quarantineFile(jar, rel, quarantine)) {
+                            blocked++;
+                            events.add("🛑 quarantined infected `" + rel + "` :: " + why);
+                            logRed("quarantined infected " + rel + " :: " + why
+                                    + " (the in-server plugin will try to auto-download a clean copy)");
+                        }
+                    } else {
+                        // report-only, and only for plugins (not vetted libraries). A suspicious new plugin is NOT
+                        // baselined: once in the vault it would count as trusted and never be reported again.
+                        List<String> sus = heuristics && rel.startsWith("plugins") ? Heuristics.analyze(jar) : List.of();
+                        if (!sus.isEmpty()) {
+                            events.add("⚠️ suspicious, NOT trusted `" + rel + "` :: " + String.join("; ", sus));
+                            logRed("SUSPICIOUS (report-only, NOT quarantined, NOT trusted) " + rel + " :: "
+                                    + String.join("; ", sus) + " - review it, then /guardio trust " + jar.getName());
+                        } else if (vault.trust(jar, rel)) {
+                            sigset.markClean(sha);
+                            mapped++;
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                // FAIL CLOSED per jar: it could not be scanned/handled, so it must not be left in place to load.
+                logRed("FAIL-CLOSED: " + rel + " could not be scanned (" + t + ") - moving it aside.");
+                if (Roots.tier(rel) == Roots.Tier.PLUGIN && quarantineFile(jar, rel, quarantine)) {
+                    blocked++;
+                    events.add("🛑 quarantined unscannable `" + rel + "` :: " + t);
+                    if (vault.has(rel) && !vault.hash(rel).equals(shaForFail) && copy(vault.file(rel), jar)) {
+                        restored++;
+                        logRed("restored " + rel + " from the vault.");
                     }
                 }
             }
         }
+
+        sigset.save();
         banner("scan/heal done: server-jar-healed=" + healed + ", blocked=" + blocked + ", restored=" + restored
                 + ", mapped=" + mapped + ", vault=" + vault.size() + ", threat-feed=" + feed.size());
         if (!events.isEmpty()) {
@@ -449,7 +496,7 @@ public final class GuardioLauncher {
             if (resp.statusCode() / 100 != 2 || tmp.length() == 0) {
                 return false;
             }
-            if (!scanner.scan(tmp).isEmpty()) {
+            if (!ScanGate.strict(scanner, tmp, 1, 0).isEmpty()) {
                 logRed("the downloaded copy ALSO matched a malware signature - rejected.");
                 return false;
             }
@@ -790,6 +837,7 @@ public final class GuardioLauncher {
             p.setProperty("threat-feed-url", "");
             p.setProperty("heuristics", "true");
             p.setProperty("self-protect", "warn"); // off | warn | refuse - refuse aborts if Guardio's jar was tampered
+            p.setProperty("fail-closed", "true"); // pre-load agent: if it crashes, refuse to start instead of loading unchecked
             p.setProperty("dev-plugins", ""); // jars YOU build+rebuild, e.g. Hyblock,HyData - re-baselined on change
             try (OutputStream out = new FileOutputStream(f)) {
                 p.store(out, "Guardio launcher config. launch-mode: auto|in-process|subprocess. server-jar-url MUST "

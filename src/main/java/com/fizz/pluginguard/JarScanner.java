@@ -51,6 +51,42 @@ final class JarScanner {
     private final List<String[]> exactNeedles;     // {needle, label} matched as-is (Base64 is case-sensitive)
     private final int overlap;
 
+    /** Bump when the scanning LOGIC changes (not only the rules) so every jar is re-scanned once. */
+    static final int ENGINE_REV = 2;
+
+    /** SHA-256 over the sorted active rules (entry paths, drop-file names, content needles) plus
+     *  {@link #ENGINE_REV}. Changes whenever a rule is added or removed, built-in or from config. */
+    String fingerprint() {
+        java.util.TreeSet<String> lines = new java.util.TreeSet<>();
+        for (String s : entrySignatures) {
+            lines.add("E:" + s);
+        }
+        for (String s : fileSignatures) {
+            lines.add("F:" + s);
+        }
+        for (String[] n : foldNeedles) {
+            lines.add("C:" + n[0] + "|" + n[1]);
+        }
+        for (String[] n : exactNeedles) {
+            lines.add("X:" + n[0] + "|" + n[1]);
+        }
+        lines.add("REV:" + ENGINE_REV);
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            for (String l : lines) {
+                md.update(l.getBytes(StandardCharsets.UTF_8));
+                md.update((byte) '\n');
+            }
+            StringBuilder sb = new StringBuilder();
+            for (byte b : md.digest()) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
     JarScanner(List<String> entrySignatures, List<String> contentSignatures) {
         this.entrySignatures = lower(Signatures.merge(Signatures.ENTRY, entrySignatures));
         this.fileSignatures = lower(Signatures.ENTRY_FILES);

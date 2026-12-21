@@ -104,7 +104,7 @@ final class Reloader {
         }
     }
 
-    private static void forcedTeardown(Plugin p, List<String> out) {
+    static void forcedTeardown(Plugin p, List<String> out) {
         try {
             HandlerList.unregisterAll(p);
         } catch (Throwable ignored) {
@@ -320,7 +320,7 @@ final class Reloader {
         }
     }
 
-    private static File getFile(Plugin p) throws Exception {
+    static File getFile(Plugin p) throws Exception {
         Method m = null;
         Class<?> c = p.getClass();
         while (c != null && m == null) {

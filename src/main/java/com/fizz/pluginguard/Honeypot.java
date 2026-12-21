@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -62,6 +61,44 @@ final class Honeypot {
             baseline.put(HOME_CANARY, homeSha);
         }
         writeBaseline(guardHome, baseline);
+    }
+
+    /**
+     * Deploys once: with no baseline it creates every canary and records the baseline; with a baseline it only
+     * re-creates canaries that are MISSING (a modified canary is left alone and stays reported by
+     * {@link #check}, so tampering done while the server was down is not wiped by the next boot).
+     * Returns what was already tripped before any repair, so the caller can report it.
+     */
+    static List<String> ensureDeployed(File serverRoot, File guardHome) {
+        if (serverRoot == null || guardHome == null) {
+            return new ArrayList<>();
+        }
+        Map<String, String> baseline = readBaseline(guardHome);
+        if (baseline.isEmpty()) {
+            deploy(serverRoot, guardHome);
+            return new ArrayList<>();
+        }
+        List<String> tripped = check(serverRoot, guardHome);
+        boolean dirty = false;
+        List<String> all = new ArrayList<>(List.of(SERVER_CANARIES));
+        all.add(HOME_CANARY);
+        for (String rel : all) {
+            File f = HOME_CANARY.equals(rel) ? new File(guardHome, HOME_CANARY) : new File(serverRoot, rel);
+            String key = HOME_CANARY.equals(rel) ? rel : toRel(rel);
+            if (f.exists()) {
+                continue; // present (intact or modified): never overwritten
+            }
+            writeCanary(f, contentFor(rel));
+            String sha = sha256(f);
+            if (sha != null && !sha.equals(baseline.get(key))) {
+                baseline.put(key, sha); // new canary, or the bait format changed between versions
+                dirty = true;
+            }
+        }
+        if (dirty) {
+            writeBaseline(guardHome, baseline);
+        }
+        return tripped;
     }
 
     /**
@@ -196,14 +233,8 @@ final class Honeypot {
         return sb.toString();
     }
 
-    /** SHA-256 of a file as lowercase hex, or {@code null} if it can't be read. */
+    /** SHA-256 of a file as lowercase hex (streamed), or {@code null} if it can't be read. */
     private static String sha256(File f) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            md.update(Files.readAllBytes(f.toPath()));
-            return hex(md.digest());
-        } catch (Exception ex) {
-            return null;
-        }
+        return Hashing.sha256(f);
     }
 }

@@ -13,7 +13,43 @@ import java.util.Locale;
  */
 final class Roots {
 
-    static final List<String> DEFAULTS = List.of("plugins", "libraries");
+    static final List<String> DEFAULTS = List.of("plugins", "libraries", "cache", "versions");
+
+    /** Always guarded, whatever a (possibly older) config or scan-roots.txt lists: the plugin folder (with
+     *  plugins/update and plugins/.paper-remapped), Paper's libraries, Paper's cache of patched jars and the
+     *  server jars in versions/. A shorter configured list can only ADD folders, never drop these. */
+    static final List<String> MANDATORY = List.of("plugins", "libraries", "cache", "versions");
+
+    /** How a guarded jar is treated. PLUGIN: full vault + heuristics policy. LIBRARY (Paper's libraries/):
+     *  signature + threat-feed only, never moved - only reported. DERIVED (cache/, versions/ and
+     *  plugins/.paper-remapped/): signature + threat-feed only, no vault copy; Paper rebuilds them, so a
+     *  hit is quarantined. */
+    enum Tier { PLUGIN, LIBRARY, DERIVED }
+
+    static Tier tier(String rel) {
+        String r = rel.replace('\\', '/');
+        if (r.startsWith("libraries/")) {
+            return Tier.LIBRARY;
+        }
+        if (r.startsWith("cache/") || r.startsWith("versions/") || r.startsWith("plugins/.paper-remapped/")) {
+            return Tier.DERIVED;
+        }
+        return Tier.PLUGIN;
+    }
+
+    /** Configured roots plus the mandatory ones, de-duplicated, order kept. */
+    static List<String> effective(List<String> configured) {
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        if (configured != null) {
+            for (String r : configured) {
+                if (r != null && !r.isBlank()) {
+                    out.add(r.trim().replace('\\', '/'));
+                }
+            }
+        }
+        out.addAll(MANDATORY);
+        return new ArrayList<>(out);
+    }
 
     private Roots() {
     }
@@ -27,7 +63,7 @@ final class Roots {
                 addIfOk(out, f, guardPath); // top-level server jar(s), e.g. purpur-1.21.11.jar
             }
         }
-        for (String r : roots) {
+        for (String r : effective(roots)) {
             walk(new File(serverRoot, r), out, guardPath);
         }
         return out;
@@ -41,7 +77,7 @@ final class Roots {
     static List<File> listLoose(File serverRoot, List<String> roots, File guardFolder) {
         List<File> out = new ArrayList<>();
         String guardPath = canon(guardFolder);
-        for (String r : (roots == null || roots.isEmpty()) ? DEFAULTS : roots) {
+        for (String r : effective(roots)) {
             walkLoose(new File(serverRoot, r), out, guardPath, 0);
         }
         return out;
@@ -78,9 +114,7 @@ final class Roots {
         if (canon(d).startsWith(guardPath)) {
             return; // never descend into our own vault/quarantine
         }
-        if (d.getName().equalsIgnoreCase(".paper-remapped")) {
-            return; // Paper/Purpur internal remap cache — remapped duplicates, not real plugins
-        }
+        // plugins/.paper-remapped/ is NOT skipped: Paper loads the remapped copy, so that is the code that runs.
         File[] fs = d.listFiles();
         if (fs == null) {
             return;
