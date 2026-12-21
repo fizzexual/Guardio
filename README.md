@@ -233,6 +233,8 @@ threat‑feed‑by‑hash, and reload idempotency via `/gtest {signature│heuri
   (deters decompilation / cracking) while keeping the entry points so it still loads. Plain `mvn package` stays
   readable for development. Obfuscation is *deterrence*, not invincibility.
 - **Build:** `mvn package` → readable dev jar; `mvn package -Prelease` → the shippable obfuscated jar.
+  **Currently broken:** the runtime gate uses `java.lang.classfile` (JDK 24+), so the Java 21 Maven build does not
+  compile. Use the Paper 26.3 build below. One build for Minecraft 1.19 to 26.3 is the next piece of work.
 
 ## Paper 26.3 build
 
@@ -311,7 +313,7 @@ How it is wired: the gate runtime (`com.fizz.pluginguard.rt`) is copied to `guar
 appended to the bootstrap class path, because Paper's plugin class loaders cannot see classes that only sit on
 the agent's class path. The JVM then prints "Sharing is only supported for boot loader classes" (application class
 data sharing is off). The transformer needs `java.lang.classfile` (JDK 24+), so this is part of the Paper 26.3
-build (`build-26.3.sh`) only; the Maven 1.21 build does not include it.
+build (`build-26.3.sh`) only.
 
 **A class that cannot be rewritten does not run.** The gate replaces it with a class of the same name that throws
 `Guardio could not check this class` when it is initialised, logs `BLOCKED <jar> unchecked-class` and notifies.
