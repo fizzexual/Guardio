@@ -886,6 +886,8 @@ public final class GuardioLauncher {
             p.setProperty("self-protect", "warn"); // off | warn | refuse - refuse aborts if Guardio's jar was tampered
             p.setProperty("fail-closed", "true"); // pre-load agent: if it crashes, refuse to start instead of loading unchecked
             p.setProperty("dev-plugins", ""); // jars YOU build+rebuild, e.g. Hyblock,HyData - re-baselined on change
+            p.setProperty("runtime-gate", "block"); // block | monitor | off - watches what plugins DO, see README
+            p.setProperty("runtime-allow", ""); // Plugin.jar:exec,network-classloader;Other.jar:native-load
             try (OutputStream out = new FileOutputStream(f)) {
                 p.store(out, "Guardio launcher config. launch-mode: auto|in-process|subprocess. server-jar-url MUST "
                         + "point to the OFFICIAL clean server jar (Purpur/Paper API). java-args/server-args are used "
