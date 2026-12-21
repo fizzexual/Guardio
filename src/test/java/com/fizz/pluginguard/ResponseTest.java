@@ -198,6 +198,10 @@ public final class ResponseTest {
         // an operator trusted it earlier (old rules did not flag it): vault copy == live jar, hash matches
         Vault v = new Vault(guard);
         v.trust(evil, "plugins/trusted-then-flagged.jar");
+        // trusted under old rules, but the current heuristics flag it (stager shape): trust must be re-earned
+        File stager = jar(new File(root, "plugins/trusted-stager.jar"), Map.of("x/Main.class",
+                b("CAFEBABE java/lang/invoke/MethodHandles$Lookup defineClass java/net/URL openConnection")));
+        v.trust(stager, "plugins/trusted-stager.jar");
         // the stored fingerprint is from other rules, and its clean list claims this hash was fine
         String sha = Hashing.sha256(evil);
         Files.createDirectories(guard.toPath());
@@ -206,6 +210,12 @@ public final class ResponseTest {
         GuardAgent.premain(root.getPath(), null);
         check(!evil.exists(), "vault-trusted jar is re-scanned when the signature set changed, and quarantined");
         check(!new Vault(guard).has("plugins/trusted-then-flagged.jar"), "its vault copy is evicted, never restored");
+        check(stager.isFile(), "a trusted jar the current heuristics flag is left in place (report-only)");
+        check(!new Vault(guard).has("plugins/trusted-stager.jar"), "...but its trust is withdrawn on a rule change");
+        check(Files.readString(new File(guard, "agent-report.txt").toPath()).contains("UNVERIFIED plugins/trusted-stager.jar :: trust withdrawn"),
+                "the report says the trust was withdrawn");
+        GuardAgent.premain(root.getPath(), null);
+        check(stager.isFile() && !new Vault(guard).has("plugins/trusted-stager.jar"), "and it is not silently re-trusted on the next boot");
 
         // same fingerprint, same bytes already scanned clean -> skipped (no rescan cost every boot)
         File ok = jar(new File(root, "plugins/ok.jar"), Map.of("x/Main.class", b("fine")));

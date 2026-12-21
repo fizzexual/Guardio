@@ -215,6 +215,17 @@ public final class GuardAgent {
                 }
                 List<String> reasons = ScanGate.strict(r.scanner, jar);
                 if (reasons.isEmpty() || Whitelist.allows(jar.getName(), r.whitelist)) {
+                    // Trust given under older rules is re-earned: if the current heuristics flag it, it loses its
+                    // vault entry and is reported as unverified (left in place, never auto-trusted again).
+                    List<String> sus = Boolean.parseBoolean(prop(guardFolder, "heuristics", "true"))
+                            && !Whitelist.allows(jar.getName(), r.whitelist) ? Heuristics.analyze(jar) : List.of();
+                    if (!sus.isEmpty()) {
+                        vault.evict(rel, new File(guardFolder, "untrusted-vault/" + rel + "." + System.currentTimeMillis()));
+                        r.report.add("UNVERIFIED " + rel + " :: trust withdrawn :: " + String.join("; ", sus));
+                        logRed("SUSPICIOUS under the current rules, trust withdrawn (NOT quarantined): " + rel + " -> "
+                                + String.join("; ", sus) + " (review it, then /guardio trust " + jar.getName() + ")");
+                        return;
+                    }
                     if (reasons.isEmpty()) {
                         r.sigset.markClean(sha);
                     }

@@ -423,6 +423,16 @@ public final class GuardioLauncher {
                         continue; // same bytes, already scanned clean with the current rules
                     }
                     if (ScanGate.strict(scanner, jar).isEmpty()) {
+                        // Trust given under older rules is re-earned: a plugin the current heuristics flag loses it
+                        // and goes back to "unverified" (reported every scan, left in place) until trusted by hand.
+                        List<String> sus = heuristics && tier == Roots.Tier.PLUGIN ? Heuristics.analyze(jar) : List.of();
+                        if (!sus.isEmpty()) {
+                            vault.evict(rel, new File(guardFolder, "untrusted-vault/" + rel + "." + System.currentTimeMillis()));
+                            events.add("⚠️ trust withdrawn `" + rel + "` :: " + String.join("; ", sus));
+                            logRed("SUSPICIOUS under the current rules, trust withdrawn (NOT quarantined) " + rel + " :: "
+                                    + String.join("; ", sus) + " - review it, then /guardio trust " + jar.getName());
+                            continue;
+                        }
                         sigset.markClean(sha);
                         continue;
                     }
