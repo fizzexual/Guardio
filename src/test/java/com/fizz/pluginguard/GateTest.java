@@ -180,7 +180,29 @@ public final class GateTest {
         Path pluginDir = work.resolve("pluginclasses");
         compile(STUBS, stubDir, null);
         compile(PLUGIN, pluginDir, stubDir);
-        URLClassLoader api = new URLClassLoader(new URL[]{stubDir.toUri().toURL()}, GateTest.class.getClassLoader());
+        // child-first for org.bukkit.*: the test classpath also carries the real Paper API, whose Bukkit has no server
+        URLClassLoader api = new URLClassLoader(new URL[]{stubDir.toUri().toURL()}, GateTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (!name.startsWith("org.bukkit.")) {
+                    return super.loadClass(name, resolve);
+                }
+                synchronized (getClassLoadingLock(name)) {
+                    Class<?> c = findLoadedClass(name);
+                    if (c == null) {
+                        try {
+                            c = findClass(name);
+                        } catch (ClassNotFoundException e) {
+                            c = super.loadClass(name, false);
+                        }
+                    }
+                    if (resolve) {
+                        resolveClass(c);
+                    }
+                    return c;
+                }
+            }
+        };
 
         Path evil = jar(pluginDir, plugins.resolve("Evil.jar"));
         Path goodJar = jar(pluginDir, plugins.resolve("Trusted.jar"));
