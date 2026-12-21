@@ -116,7 +116,9 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         this.msg = new Messages(YamlConfiguration.loadConfiguration(msgFile), Messages.bundledDefaults(this::getResource));
 
         this.vault = new Vault(home);
-        this.scanner = new JarScanner(c.getStringList("signatures.entry"), c.getStringList("signatures.content"));
+        this.threatFeed = ThreatFeed.load(home, c.getString("threat-feed.url", ""));
+        this.scanner = new JarScanner(c.getStringList("signatures.entry"), c.getStringList("signatures.content"),
+                threatFeed.pack());
         this.roots = c.getStringList("scanning.roots").isEmpty() ? Roots.DEFAULTS : c.getStringList("scanning.roots");
         this.whitelist = Whitelist.load(home);
         this.autoQuarantine = c.getBoolean("response.auto-quarantine", true);
@@ -131,13 +133,12 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         this.allowlistOnly = c.getBoolean("response.allowlist-only", false);
         this.realTimeWatch = c.getBoolean("scanning.real-time-watch", true);
         copyResourceIfMissing("sources.yml", new File(home, "sources.yml"));
-        this.healer = new Healer(scanner);
+        this.healer = new Healer(scanner, threatFeed);
         this.sources = loadSources();
         String gv = c.getString("heal.game-version", "");
         this.gameVersion = (gv == null || gv.isBlank()) ? Bukkit.getBukkitVersion().split("-")[0] : gv.trim();
         String sn = c.getString("general.server-name", "");
         this.serverName = (sn == null || sn.isBlank()) ? serverRoot.getName() : sn;
-        this.threatFeed = ThreatFeed.loadOrFetch(new File(home, "threat-feed.txt"), c.getString("threat-feed.url", ""));
 
         this.discordEnabled = c.getBoolean("discord.enabled", false);
         String wh = c.getString("discord.webhook", "");
@@ -407,7 +408,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
             if (sha != null) {
                 snapshot.put(rel, sha);
             }
-            boolean feedHit = threatFeed != null && threatFeed.contains(sha);
+            boolean feedHit = threatFeed != null && threatFeed.matches(jar, sha);
             boolean isPlugin = rel.startsWith("plugins");
             boolean allowlistBlock = allowlistOnly && isPlugin && !inVault && !feedHit && sigReasons.isEmpty()
                     && !Whitelist.allows(jar.getName(), whitelist);
@@ -590,7 +591,7 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
             }
             // Don't restore from the vault if the vault copy IS the known-malware (a feed hash on a previously
             // trusted jar) — that would re-install the payload. Quarantine only; let heal fetch a clean copy.
-            boolean vaultIsMalware = vault.has(rel) && threatFeed != null && threatFeed.contains(vault.hash(rel));
+            boolean vaultIsMalware = vault.has(rel) && threatFeed != null && threatFeed.matches(vault.file(rel), vault.hash(rel));
             File clean = (autoRestore && vault.has(rel) && !vaultIsMalware) ? vault.file(rel) : null;
             pending.add(new Pending(jar, rel, clean, new File(home, "quarantine")));
             if (clean == null) {

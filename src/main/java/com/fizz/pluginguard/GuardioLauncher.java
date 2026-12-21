@@ -281,12 +281,12 @@ public final class GuardioLauncher {
 
     private static void scanAndHeal(File serverRoot, File guardFolder, Props cfg) {
         Vault vault = new Vault(guardFolder);
-        JarScanner scanner = new JarScanner(ENTRY_SIGS, CONTENT_SIGS);
+        ThreatFeed feed = ThreatFeed.load(guardFolder, cfg.get("threat-feed-url", ""));
+        JarScanner scanner = new JarScanner(ENTRY_SIGS, CONTENT_SIGS, feed.pack());
         File quarantine = new File(guardFolder, "quarantine");
         List<String> roots = Arrays.asList(cfg.get("scan-roots", "plugins,libraries").trim().split("\\s*,\\s*"));
         String serverJarName = cfg.get("server-jar", "");
         String serverJarUrl = cfg.get("server-jar-url", "");
-        ThreatFeed feed = ThreatFeed.loadOrFetch(new File(guardFolder, "threat-feed.txt"), cfg.get("threat-feed-url", ""));
         boolean heuristics = Boolean.parseBoolean(cfg.get("heuristics", "true"));
         List<String> devPlugins = DevPlugins.parse(cfg.get("dev-plugins", ""));
         String webhook = cfg.get("discord-webhook", "");
@@ -308,14 +308,14 @@ public final class GuardioLauncher {
                 // transient read error - do NOT treat a clean server jar as infected + replace it.
                 logRed("server jar " + serverJarName + " could not be read (" + sr.get(0) + ") - skipping heal this boot.");
             } else {
-                boolean infected = !missing && (!sr.isEmpty() || feed.contains(sha));
+                boolean infected = !missing && (!sr.isEmpty() || feed.matches(serverJar, sha));
                 boolean tampered = !missing && vault.has(serverJarName)
                         && (sha == null || !sha.equals(vault.hash(serverJarName)));
                 if (missing || infected || tampered) {
                     logRed("server jar " + serverJarName + (missing ? " is MISSING"
                             : infected ? " is INFECTED" : " was MODIFIED (differs from the trusted copy)")
                             + " - downloading a clean copy from " + serverJarUrl);
-                    if (downloadVerify(serverJarUrl, serverJar, scanner, quarantine, serverJarName)) {
+                    if (downloadVerify(serverJarUrl, serverJar, scanner, feed, cfg.get("server-jar-sha256", ""), quarantine, serverJarName)) {
                         vault.trust(serverJar, serverJarName);
                         healed++;
                         events.add("✅ healed server jar `" + serverJarName + "` from the official source");
@@ -341,7 +341,7 @@ public final class GuardioLauncher {
             }
             String rel = Vault.rel(serverRoot, jar);
             String sha = Hashing.sha256(jar);
-            if (feed.contains(sha)) {
+            if (feed.matches(jar, sha)) {
                 // a known-malware hash is authoritative - quarantine even if this jar was previously mapped/trusted
                 File trusted = TrustedBackups.find(guardFolder, null, jar.getName(), scanner);
                 if (trusted != null && quarantineFile(jar, rel, quarantine) && copy(trusted, jar)) {
@@ -434,8 +434,13 @@ public final class GuardioLauncher {
     }
 
     /** Downloads {@code url} to {@code dest}, verifying it's clean (re-scan) and quarantining the old file. */
-    private static boolean downloadVerify(String url, File dest, JarScanner scanner, File quarantine, String rel) {
+    private static boolean downloadVerify(String url, File dest, JarScanner scanner, ThreatFeed feed, String pinnedSha256,
+                                          File quarantine, String rel) {
         if (url == null || url.isBlank()) {
+            return false;
+        }
+        if (!SecureUrl.https(url)) {
+            logRed("server-jar-url must be an https:// address - refusing to download over plain http.");
             return false;
         }
         File tmp = null;
@@ -449,7 +454,16 @@ public final class GuardioLauncher {
             if (resp.statusCode() / 100 != 2 || tmp.length() == 0) {
                 return false;
             }
-            if (!scanner.scan(tmp).isEmpty()) {
+            if (!SecureUrl.https(resp.uri().toString())) {
+                logRed("the download was redirected to a non-https address - rejected.");
+                return false;
+            }
+            if (pinnedSha256 != null && !pinnedSha256.isBlank()
+                    && !pinnedSha256.trim().equalsIgnoreCase(Hashing.sha256(tmp))) {
+                logRed("the downloaded server jar does not match 'server-jar-sha256' - rejected.");
+                return false;
+            }
+            if (!scanner.scan(tmp).isEmpty() || feed.matches(tmp, Hashing.sha256(tmp))) {
                 logRed("the downloaded copy ALSO matched a malware signature - rejected.");
                 return false;
             }
@@ -795,7 +809,7 @@ public final class GuardioLauncher {
                 p.store(out, "Guardio launcher config. launch-mode: auto|in-process|subprocess. server-jar-url MUST "
                         + "point to the OFFICIAL clean server jar (Purpur/Paper API). java-args/server-args are used "
                         + "only if the host passed none (the host's own JVM flags are forwarded automatically). "
-                        + "discord-webhook: alerts on quarantine/heal. threat-feed-url: known-malware SHA-256 list. "
+                        + "discord-webhook: alerts on quarantine/heal. threat-feed-url: signed rule pack (blank = the official Guardio pack, off = none). "
                         + "heuristics: report-only backdoor-pattern flagging.");
             }
         }

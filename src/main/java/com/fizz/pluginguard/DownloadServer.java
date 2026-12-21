@@ -32,9 +32,12 @@ import java.util.concurrent.TimeUnit;
  *       served and no port is opened ({@link #isDisabled()} returns {@code true}).</li>
  *   <li><b>Bind scope.</b> Binds loopback ({@code 127.0.0.1}) when {@code bindLocalhostOnly},
  *       otherwise all interfaces ({@code 0.0.0.0}). Callers should default to loopback only.</li>
- *   <li><b>Authentication.</b> Every request must present the exact token via the
- *       {@code X-Guardio-Token} header or {@code ?token=} query param. Comparison is
- *       constant-time ({@link MessageDigest#isEqual}). Missing/wrong token yields 401 and no body.</li>
+ *   <li><b>Authentication.</b> Every request must present the exact token in an
+ *       {@code Authorization: Bearer <token>} header. A token in the query string is never read (URLs end up in
+ *       logs and history). Comparison is constant-time ({@link MessageDigest#isEqual}). Missing/wrong token
+ *       yields 401 and no body.</li>
+ *   <li><b>Rate limit.</b> {@value #MAX_FAILS} failed authentications from one address within a minute lock that
+ *       address out for the rest of the minute (429, even with the right token).</li>
  *   <li><b>Path containment.</b> Only files whose real (canonical, symlink-resolved) path lies
  *       inside an allowed base are served. Allowed bases are {@code guardHome/vault},
  *       {@code guardHome} (for {@code *.txt} reports and {@code *.html}), and
@@ -50,7 +53,9 @@ import java.util.concurrent.TimeUnit;
  */
 final class DownloadServer {
 
-    private static final String TOKEN_HEADER = "X-Guardio-Token";
+    static final int MAX_FAILS = 10;
+    private static final long WINDOW_MS = 60_000;
+    private static final int MAX_TRACKED = 4096;
     private static final String OCTET_STREAM = "application/octet-stream";
 
     private final int port;
@@ -62,6 +67,8 @@ final class DownloadServer {
 
     private HttpServer server;
     private ExecutorService executor;
+    /** address -> times of recent failed authentications (guarded by itself). */
+    private final Map<String, java.util.ArrayDeque<Long>> failures = new LinkedHashMap<>();
 
     DownloadServer(int port, String token, boolean bindLocalhostOnly, boolean allowQuarantine, File guardHome) {
         this.port = port;
@@ -90,12 +97,25 @@ final class DownloadServer {
         }
         String host = bindLocalhostOnly ? "127.0.0.1" : "0.0.0.0";
         HttpServer s = HttpServer.create(new InetSocketAddress(host, port), 0);
+        // (port 0 = any free port, used by tests; read it back with boundPort())
         this.executor = Executors.newFixedThreadPool(2);
         s.setExecutor(executor);
         s.createContext("/", wrap(this::handleIndex));
         s.createContext("/dl", wrap(this::handleDownload));
         s.start();
         this.server = s;
+    }
+
+    /** The port the server is really listening on (differs from the configured one only for port 0). */
+    int boundPort() {
+        HttpServer s = server;
+        return s == null ? -1 : s.getAddress().getPort();
+    }
+
+    /** The address the server is bound to, or null when it is not running. */
+    String boundHost() {
+        HttpServer s = server;
+        return s == null ? null : s.getAddress().getAddress().getHostAddress();
     }
 
     /** Stops the server and shuts down its executor. Idempotent and safe if never started. */
@@ -151,9 +171,9 @@ final class DownloadServer {
             .append("<title>Guardio Downloads</title></head><body>")
             .append("<h1>Guardio Downloads</h1>")
             // The token is NEVER embedded in the page or links (it would leak into history/proxy logs). Fetch
-            // with the header, e.g.:  curl -H "X-Guardio-Token: <token>" -O http://host:20010/dl?path=<path>
-            .append("<p>Fetch a file with your token in the <code>X-Guardio-Token</code> header:<br>")
-            .append("<code>curl -H \"X-Guardio-Token: &lt;token&gt;\" -OJ http://&lt;host&gt;:")
+            // with the header, e.g.:  curl -H "Authorization: Bearer <token>" -OJ http://host:20010/dl?path=<path>
+            .append("<p>Fetch a file with your token in the <code>Authorization: Bearer</code> header:<br>")
+            .append("<code>curl -H \"Authorization: Bearer &lt;token&gt;\" -OJ http://&lt;host&gt;:")
             .append(port).append("/dl?path=&lt;path&gt;</code></p>");
 
         for (Map.Entry<String, Path> base : allowedBases().entrySet()) {
@@ -216,19 +236,64 @@ final class DownloadServer {
     // --- security: auth + path containment -----------------------------------
 
     /**
-     * Constant-time token check against {@code X-Guardio-Token} header or {@code ?token=}.
-     * On failure sends 401 (no body) and returns false.
+     * Constant-time token check against the {@code Authorization: Bearer} header. A locked-out address gets 429,
+     * a missing/wrong token gets 401 (and counts as a failure). Returns false after answering.
      */
     private boolean authorize(HttpExchange exchange) throws IOException {
-        String presented = exchange.getRequestHeaders().getFirst(TOKEN_HEADER);
-        if (presented == null) {
-            presented = parseQuery(exchange).get("token");
+        String who = exchange.getRemoteAddress().getAddress().getHostAddress();
+        if (lockedOut(who)) {
+            exchange.getResponseHeaders().set("Retry-After", "60");
+            sendText(exchange, 429, "Too Many Requests");
+            return false;
         }
+        String presented = bearer(exchange.getRequestHeaders().getFirst("Authorization"));
         if (presented != null && tokensMatch(presented, token)) {
             return true;
         }
+        recordFailure(who);
+        exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer");
         sendText(exchange, 401, "Unauthorized");
         return false;
+    }
+
+    /** The token after "Bearer " (scheme is case-insensitive), or null when the header is missing/other. */
+    private static String bearer(String header) {
+        if (header == null || header.length() < 8 || !header.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return null;
+        }
+        String t = header.substring(7).strip();
+        return t.isEmpty() ? null : t;
+    }
+
+    private boolean lockedOut(String who) {
+        long now = System.currentTimeMillis();
+        synchronized (failures) {
+            java.util.ArrayDeque<Long> q = failures.get(who);
+            if (q == null) {
+                return false;
+            }
+            while (!q.isEmpty() && now - q.peekFirst() > WINDOW_MS) {
+                q.pollFirst();
+            }
+            return q.size() >= MAX_FAILS;
+        }
+    }
+
+    private void recordFailure(String who) {
+        long now = System.currentTimeMillis();
+        synchronized (failures) {
+            if (failures.size() >= MAX_TRACKED && !failures.containsKey(who)) {
+                failures.entrySet().removeIf(e -> e.getValue().isEmpty() || now - e.getValue().peekLast() > WINDOW_MS);
+                if (failures.size() >= MAX_TRACKED) {
+                    failures.remove(failures.keySet().iterator().next());
+                }
+            }
+            java.util.ArrayDeque<Long> q = failures.computeIfAbsent(who, k -> new java.util.ArrayDeque<>());
+            while (!q.isEmpty() && now - q.peekFirst() > WINDOW_MS) {
+                q.pollFirst();
+            }
+            q.addLast(now);
+        }
     }
 
     /** Constant-time comparison of two tokens by their UTF-8 bytes. */

@@ -5,15 +5,19 @@
 #
 # Key   = the plugin's name (from its plugin.yml) OR its jar filename.
 # Value = one of:
-#   modrinth:<slug>          download the latest matching build from Modrinth
-#   url:<direct-jar-url>     download this exact jar (e.g. a vendor/CI link)
-#   github:<owner/repo>      download the latest GitHub release's .jar asset
+#   modrinth:<slug>                       latest matching build from Modrinth (Modrinth publishes the hash)
+#   url:<https-jar-url>;sha256=<hex>      this exact jar; the pinned SHA-256 is REQUIRED
+#   github:<owner/repo>;sha256=<hex>      the latest release's .jar asset; the pinned SHA-256 is REQUIRED
 #
-# Premium/private plugins have no free source — leave them out; PluginGuard will flag them
-# for manual reinstall from your own purchase instead of guessing.
+# Without a pin a url:/github: source is skipped. Only https addresses are used. The plugin name is matched
+# exactly (no "closest search hit"), the downloaded jar's plugin.yml must carry the same name, and it must pass
+# the signature scan, the rule-pack hash check and the heuristic scan before it replaces anything.
+# After a new release of a pinned plugin, check it and update the sha256 here.
+#
+# Premium/private plugins have no free source - leave them out; Guardio flags them for a manual reinstall.
 
 overrides:
-  # Examples — uncomment / edit as needed:
-  # ProtocolLib: "github:dmulloy2/ProtocolLib"
+  # Examples - uncomment / edit as needed:
+  # ProtocolLib: "github:dmulloy2/ProtocolLib;sha256=<64 hex>"
   # ViaVersion: "modrinth:viaversion"
-  # MyCustomPlugin: "url:https://my.cdn/clean/MyCustomPlugin-1.0.jar"
+  # MyCustomPlugin: "url:https://my.cdn/clean/MyCustomPlugin-1.0.jar;sha256=<64 hex>"

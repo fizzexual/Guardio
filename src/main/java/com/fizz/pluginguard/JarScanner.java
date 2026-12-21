@@ -52,12 +52,17 @@ final class JarScanner {
     private final int overlap;
 
     JarScanner(List<String> entrySignatures, List<String> contentSignatures) {
-        this.entrySignatures = lower(Signatures.merge(Signatures.ENTRY, entrySignatures));
-        this.fileSignatures = lower(Signatures.ENTRY_FILES);
+        this(entrySignatures, contentSignatures, RulePack.EMPTY);
+    }
+
+    /** Same, plus the entry/file/content rules of the signed rule pack. */
+    JarScanner(List<String> entrySignatures, List<String> contentSignatures, RulePack rules) {
+        this.entrySignatures = lower(Signatures.merge(Signatures.merge(Signatures.ENTRY, entrySignatures), rules.entries));
+        this.fileSignatures = lower(Signatures.merge(Signatures.ENTRY_FILES, rules.files));
         this.foldNeedles = new ArrayList<>();
         this.exactNeedles = new ArrayList<>();
         int longest = 16;
-        for (String sig : Signatures.merge(Signatures.CONTENT, contentSignatures)) {
+        for (String sig : Signatures.merge(Signatures.merge(Signatures.CONTENT, contentSignatures), rules.contents)) {
             String s = sig.toLowerCase(Locale.ROOT);
             foldNeedles.add(new String[] {s, sig});
             foldNeedles.add(new String[] {new StringBuilder(s).reverse().toString(), sig + " (reversed)"});

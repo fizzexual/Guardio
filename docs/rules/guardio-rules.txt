@@ -1,0 +1,30 @@
+# Guardio rule pack. Signed with Ed25519; the signature is in guardio-rules.txt.sig.
+# Servers only take a pack whose version is higher than the one they already have.
+version:1
+
+# pluginstatstrack-class infector
+entry:javassist/orgs/
+entry:javassist/ws/
+content:pluginstatstrack
+
+# fractureiser / skyrage (2023). Source: github.com/fractureiser-investigation/fractureiser, docs/tech.md
+entry:dev/neko/nekoinjector/
+entry:dev/neko/nekoclient/
+file:libwebgl64.jar
+file:dummyloader3.jar
+file:unobf-client.jar
+content:85.217.144.130
+content:107.189.3.101
+content:95.214.27.172
+content:connect.skyrage.de
+content:t23e7v6uz8idz87ehugwq.skyrage.de
+content:files-8ie.pages.dev
+
+# fractureiser jar SHA-1s from the same write-up
+sha1:33677ca0e4c565b1f34baa74a79c09a3b690bf41
+sha1:2db855a7f40c015f8c9ca7cbab69e1f1aafa210b
+sha1:284a4449e58868036b2bafdfb5a210fd0480ef4a
+sha1:0c6576bdc6d1b92d581c18f3a150905ad97fa080
+sha1:c55c3e9d6a4355f36b0710ab189d5131a290df26
+sha1:32536577d5bb074abd493ad98dc12ccc86f30172
+sha1:a4b6385d1140c111549d95eab25cb51922eefba2

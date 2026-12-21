@@ -62,11 +62,11 @@ public final class GuardAgent {
             }
             File quarantine = new File(guardFolder, "quarantine");
             Vault vault = new Vault(guardFolder);
-            JarScanner scanner = new JarScanner(ENTRY_SIGS, CONTENT_SIGS);
+            ThreatFeed feed = ThreatFeed.load(guardFolder, prop(guardFolder, "threat-feed-url", ""));
+            JarScanner scanner = new JarScanner(ENTRY_SIGS, CONTENT_SIGS, feed.pack());
             List<String> whitelist = Whitelist.load(guardFolder);
             List<String> roots = readRoots(guardFolder);
             List<String> devPlugins = DevPlugins.parse(prop(guardFolder, "dev-plugins", ""));
-            ThreatFeed feed = ThreatFeed.loadOrFetch(new File(guardFolder, "threat-feed.txt"), null); // launcher-cached
             List<File> jars = Roots.listJars(serverRoot, roots, guardFolder);
 
             List<String> report = new ArrayList<>();
@@ -79,7 +79,7 @@ public final class GuardAgent {
             for (File jar : jars) {
                 String rel = Vault.rel(serverRoot, jar);
                 String sha = Hashing.sha256(jar);
-                if (feed.contains(sha)) {
+                if (feed.matches(jar, sha)) {
                     // known-malware hash is authoritative — quarantine even if previously mapped/trusted
                     if (quarantine(jar, rel, quarantine)) {
                         blocked++;
@@ -125,7 +125,7 @@ public final class GuardAgent {
                 } else {
                     List<String> reasons = scanner.scan(jar);
                     boolean sig = !reasons.isEmpty() && !Whitelist.allows(jar.getName(), whitelist);
-                    boolean feedHit = feed.contains(sha);
+                    boolean feedHit = feed.matches(jar, sha);
                     if (sig || feedHit) {
                         String why = sig ? String.join("; ", reasons) : "known-malware hash (threat feed)";
                         if (quarantine(jar, rel, quarantine)) {

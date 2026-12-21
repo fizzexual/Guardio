@@ -113,6 +113,7 @@
                                 <option>-keep public class com.fizz.pluginguard.PluginGuard { *; }</option>
                                 <option>-keep public class com.fizz.pluginguard.GuardioLauncher { public static void main(java.lang.String[]); }</option>
                                 <option>-keep public class com.fizz.pluginguard.GuardAgent { public static void premain(java.lang.String, java.lang.instrument.Instrumentation); public static void agentmain(java.lang.String, java.lang.instrument.Instrumentation); }</option>
+                                <option>-keep public class com.fizz.pluginguard.RulePackTool { public static void main(java.lang.String[]); }</option>
                                 <option>-keepclassmembers enum * { public static **[] values(); public static ** valueOf(java.lang.String); }</option>
                             </options>
                         </configuration>

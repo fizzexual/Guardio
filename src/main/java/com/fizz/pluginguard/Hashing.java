@@ -13,8 +13,13 @@ final class Hashing {
     }
 
     static String sha256(File f) {
+        return hex(f, "SHA-256");
+    }
+
+    /** Lower-case hex digest of a file ("SHA-256", "SHA-1", "SHA-512"); null if it can't be read. */
+    static String hex(File f, String algo) {
         try (InputStream in = new BufferedInputStream(new FileInputStream(f))) {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            MessageDigest md = MessageDigest.getInstance(algo);
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) > 0) {

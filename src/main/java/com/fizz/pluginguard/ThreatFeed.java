@@ -2,63 +2,53 @@ package com.fizz.pluginguard;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.file.Files;
-import java.time.Duration;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 
 /**
- * Known-malware SHA-256 hash feed. Fetches a plaintext list (one hash per line, optional "{@code <hash> name}",
- * {@code #} comments) from a URL, caches it to disk, and matches jars by hash — so a known payload is caught
- * even when renamed. Pure JDK (no Gson) so every layer can use it. Best-effort: a fetch failure falls back to
- * the cached copy, and an empty feed simply matches nothing.
+ * What the three layers (launcher, pre-load agent, plugin) ask "is this jar known malware?" and "which extra
+ * rules do I scan with?". It joins two sources:
+ * <ul>
+ *   <li>the signed {@link RulePack} (fetched over https, cached in {@code guardio/rules/}), and</li>
+ *   <li>{@code guardio/threat-feed.txt}: SHA-256 hashes the operator keeps by hand. It is never fetched, so a
+ *       download cannot write to it.</li>
+ * </ul>
+ * An unsigned remote list is no longer read: anyone able to alter it could have the server quarantine its own
+ * plugins.
  */
 final class ThreatFeed {
 
-    private final Set<String> hashes = new HashSet<>();
+    private final RulePack pack;
+    private final Set<String> local = new HashSet<>();
 
-    private ThreatFeed() {
+    private ThreatFeed(RulePack pack) {
+        this.pack = pack;
     }
 
-    /** Refreshes the cache from {@code url} (best-effort) then loads hashes from the cache file. */
-    static ThreatFeed loadOrFetch(File cache, String url) {
-        ThreatFeed f = new ThreatFeed();
-        if (url != null && !url.isBlank()) {
+    /** {@code home} = the guardio folder. {@code url}: see {@link RulePack#load}. */
+    static ThreatFeed load(File home, String url) {
+        ThreatFeed f = new ThreatFeed(RulePack.load(home, url));
+        File manual = new File(home, "threat-feed.txt");
+        if (manual.isFile()) {
             try {
-                HttpClient http = HttpClient.newBuilder()
-                        .followRedirects(HttpClient.Redirect.NORMAL).connectTimeout(Duration.ofSeconds(15)).build();
-                HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                        .header("User-Agent", "Guardio/1.0").timeout(Duration.ofSeconds(30)).GET().build();
-                HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
-                if (resp.statusCode() / 100 == 2 && resp.body() != null && !resp.body().isBlank()) {
-                    File p = cache.getParentFile();
-                    if (p != null) {
-                        p.mkdirs();
-                    }
-                    Files.writeString(cache.toPath(), resp.body());
-                }
-            } catch (Exception ignored) {
-                // offline / bad URL — fall back to the cached copy
-            }
-        }
-        if (cache.isFile()) {
-            try {
-                for (String line : Files.readAllLines(cache.toPath())) {
-                    f.add(line);
+                for (String line : Files.readAllLines(manual.toPath())) {
+                    f.addLocal(line);
                 }
             } catch (IOException ignored) {
-                // unreadable cache — feed stays empty
+                // unreadable file - the pack still applies
             }
         }
         return f;
     }
 
-    private void add(String line) {
+    /** A feed over a given pack and no local list (tests). */
+    static ThreatFeed of(RulePack pack) {
+        return new ThreatFeed(pack);
+    }
+
+    private void addLocal(String line) {
         String s = line.trim();
         if (s.isEmpty() || s.startsWith("#")) {
             return;
@@ -69,15 +59,24 @@ final class ThreatFeed {
         }
         String h = (sp > 0 ? s.substring(0, sp) : s).trim().toLowerCase(Locale.ROOT);
         if (h.matches("[0-9a-f]{64}")) {
-            hashes.add(h);
+            local.add(h);
         }
     }
 
+    RulePack pack() {
+        return pack;
+    }
+
     boolean contains(String sha256) {
-        return sha256 != null && hashes.contains(sha256.toLowerCase(Locale.ROOT));
+        return sha256 != null && (local.contains(sha256.toLowerCase(Locale.ROOT)) || pack.hasSha256(sha256));
+    }
+
+    /** Whole-jar check: SHA-256 (already computed by the caller) and, when the pack lists any, SHA-1. */
+    boolean matches(File jar, String sha256) {
+        return contains(sha256) || (jar != null && pack.hashHit(jar, sha256) != null);
     }
 
     int size() {
-        return hashes.size();
+        return local.size() + pack.hashCount();
     }
 }
