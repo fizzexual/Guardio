@@ -45,6 +45,11 @@ public final class GuardioTester extends JavaPlugin implements CommandExecutor, 
           + "343d75082f342e33373f7a3f223f397a303b2c3b75363b343d750a2835393f2929182f33363e3f28";
 
     @Override
+    public void onLoad() {
+        getLogger().info("onLoad"); // a reload must run it again, as a server start does
+    }
+
+    @Override
     public void onEnable() {
         if (getCommand("gtest") != null) {
             getCommand("gtest").setExecutor(this);

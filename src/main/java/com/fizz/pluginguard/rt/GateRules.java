@@ -45,6 +45,7 @@ public final class GateRules {
     private static final String STR = "Ljava/lang/String;";
     private static final String CLS = "Ljava/lang/Class;";
     private static final String PLUGIN = "Lorg/bukkit/plugin/Plugin;";
+    private static final String PAPER_REFLECTION = "io/papermc/paper/pluginremap/reflect/PaperReflectionHolder";
 
     static {
         // OS commands
@@ -71,6 +72,7 @@ public final class GateRules {
         r("java/lang/Runtime", "loadLibrary", null, "native", "p0", "");
         r("java/lang/foreign/SymbolLookup", "libraryLookup", null, "native", "p0", "");
         r("java/lang/foreign/Linker", "nativeLinker", null, "native", "", "");
+        r("jdk/incubator/foreign/CLinker", "getInstance", null, "native", "", ""); // the same on Java 17
         // file writes
         r("java/io/FileOutputStream", "<init>", null, "write", "p0in:" + FILE_OR_STRING, "");
         r("java/io/FileWriter", "<init>", null, "write", "p0in:" + FILE_OR_STRING, "");
@@ -123,6 +125,8 @@ public final class GateRules {
         r("java/lang/System", "setProperty", null, "sysprop", "p0", "");
         r("java/lang/System", "clearProperty", null, "sysprop", "p0", "");
         r("java/lang/System", "setProperties", null, "sysprops", "", "");
+        // Java 17 still allows it: a security manager could veto Guardio's own file operations
+        r("java/lang/System", "setSecurityManager", null, "secman", "", "");
         for (String owner : List.of("java/util/Properties", "java/util/Hashtable", "java/util/Map", "java/util/Dictionary")) {
             for (String n : List.of("put", "setProperty", "remove", "putIfAbsent", "replace", "merge", "compute",
                     "computeIfAbsent", "computeIfPresent")) {
@@ -174,6 +178,23 @@ public final class GateRules {
         r("java/lang/invoke/MethodHandles$Lookup", "unreflectConstructor", null, "unreflect", "p0", "");
         r("java/lang/reflect/Method", "invoke", null, "minvoke", "", "");
         r("java/lang/reflect/Constructor", "newInstance", null, "cnew", "", "");
+        // Paper 1.20.5 to 1.21.x rewrites a plugin's reflection and defineClass calls into static calls on this
+        // class before the gate sees them. The receiver becomes the first parameter.
+        r(PAPER_REFLECTION, "forName", null, "forname", "t:" + STR, "");
+        for (String n : List.of("getMethod", "getDeclaredMethod")) {
+            r(PAPER_REFLECTION, n, null, "getmethod", "p0", "p1");
+        }
+        for (String n : List.of("getField", "getDeclaredField")) {
+            r(PAPER_REFLECTION, n, null, "guardclass", "p0", "");
+        }
+        for (String n : List.of("findVirtual", "findStatic", "findSpecial")) {
+            r(PAPER_REFLECTION, n, null, "mh-getmethod", "p1", "p2");
+        }
+        for (String n : List.of("findGetter", "findSetter", "findStaticGetter", "findStaticSetter", "findVarHandle",
+                "findStaticVarHandle")) {
+            r(PAPER_REFLECTION, n, null, "guardclass", "p1", "");
+        }
+        r(PAPER_REFLECTION, "defineClass", null, "define", "t:" + STR, "");
     }
 
     private GateRules() {

@@ -2,8 +2,6 @@ package com.fizz.pluginguard;
 
 import com.fizz.pluginguard.rt.Gate;
 
-import javax.tools.JavaCompiler;
-import javax.tools.ToolProvider;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -30,7 +28,7 @@ import java.util.jar.JarOutputStream;
 /**
  * Tests for the runtime gate. Small "plugin" classes are compiled here, put into jars under a fake
  * server's plugins/ folder, rewritten by {@link GateTransformer} and run, to prove what is blocked and what is not.
- * Run: java -cp "build/c;build/test" com.fizz.pluginguard.GateTest <workdir> [ignored...]
+ * Run: java -cp "build/c;build/test-java<n>" com.fizz.pluginguard.GateTest <workdir> [ignored...]
  */
 public final class GateTest {
 
@@ -640,15 +638,14 @@ public final class GateTest {
         if (cur != null) {
             files.add(write(src, cur, sb));
         }
-        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
-        List<String> args = new ArrayList<>(List.of("--release", "25", "-proc:none", "-nowarn", "-d", out.toString()));
+        List<String> args = new ArrayList<>(List.of("-proc:none", "-nowarn", "-d", out.toString()));
         if (classpath != null) {
             args.addAll(List.of("-cp", classpath.toString()));
         }
         for (File f : files) {
             args.add(f.getPath());
         }
-        int rc = jc.run(null, null, null, args.toArray(new String[0]));
+        int rc = TestJavac.run(args.toArray(new String[0]));
         if (rc != 0) {
             throw new IllegalStateException("fixture compile failed");
         }
@@ -717,7 +714,7 @@ public final class GateTest {
             Files.writeString(src, "package fx2; public class GCmd extends org.bukkit.command.Command { public GCmd(){ super(\""
                     + name + "\"); } public boolean execute(org.bukkit.command.CommandSender s, String l, String[] a){ return true; } }");
             Path cp = Path.of(cmd.getProtectionDomain().getCodeSource().getLocation().toURI());
-            int rc = ToolProvider.getSystemJavaCompiler().run(null, null, null, "--release", "25", "-proc:none", "-nowarn",
+            int rc = TestJavac.run("-proc:none", "-nowarn",
                     "-cp", cp.toString(), "-d", dir.toString(), src.toString());
             if (rc != 0) {
                 throw new IllegalStateException("GCmd compile failed");

@@ -18,7 +18,7 @@ import java.util.zip.ZipOutputStream;
 /**
  * Attack corpus for the signature scanner + heuristics. Every jar written here is INERT: entries only contain bytes
  * that look like markers; nothing is a real class and nothing is ever executed.
- * Run: java -cp "build/c;build/test" com.fizz.pluginguard.ScannerTest <workdir> [clean jars or folders...]
+ * Run: java -cp "build/c;build/test-java<n>" com.fizz.pluginguard.ScannerTest <workdir> [clean jars or folders...]
  * The optional extra args are KNOWN-CLEAN jars/folders (e.g. Paper's libraries/) that must produce no signature hit.
  */
 public final class ScannerTest {

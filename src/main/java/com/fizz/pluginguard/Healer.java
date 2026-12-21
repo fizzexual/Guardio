@@ -100,10 +100,15 @@ final class Healer {
         this.allowPlainHttp = allowPlainHttp;
     }
 
-    /** Shuts down the long-lived HttpClient's SelectorManager thread + connection pool (Java 21 AutoCloseable). */
+    /**
+     * Shuts down the long-lived HttpClient's SelectorManager thread + connection pool. A client can be closed from
+     * Java 21 on; an older one ends its thread when it is garbage collected.
+     */
     void close() {
         try {
-            http.close();
+            if (http instanceof AutoCloseable c) {
+                c.close();
+            }
         } catch (Throwable ignored) {
             // best effort
         }

@@ -327,13 +327,29 @@ final class RulePack {
         if (!SecureUrl.allowed(url, allowPlainHttp)) {
             return "refusing non-https rule pack URL";
         }
-        try (HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(Duration.ofSeconds(8)).build()) {
+        HttpClient http = null;
+        try {
+            // inside the try: a client that cannot even be built is a failed download, never a failed start
+            http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
+                    .connectTimeout(Duration.ofSeconds(8)).build();
             byte[] pack = fetch(http, url, MAX_PACK_BYTES, allowPlainHttp);
             byte[] sig = fetch(http, url + ".sig", MAX_SIG_BYTES, allowPlainHttp);
             return ingest(rulesDir, pack, sig, key);
         } catch (Exception ex) {
             return "download failed: " + ex.getMessage();
+        } finally {
+            close(http);
+        }
+    }
+
+    /** A client can be closed from Java 21 on; an older one ends its thread when it is garbage collected. */
+    private static void close(HttpClient http) {
+        try {
+            if (http instanceof AutoCloseable c) {
+                c.close();
+            }
+        } catch (Exception ignored) {
+            // the answer is already in hand
         }
     }
 

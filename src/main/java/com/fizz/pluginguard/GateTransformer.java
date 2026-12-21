@@ -2,32 +2,27 @@ package com.fizz.pluginguard;
 
 import com.fizz.pluginguard.rt.Gate;
 import com.fizz.pluginguard.rt.GateRules;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.ConstantDynamic;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
+import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TypeInsnNode;
+import org.objectweb.asm.tree.VarInsnNode;
 
 import java.io.File;
-import java.lang.classfile.ClassBuilder;
-import java.lang.classfile.ClassFile;
-import java.lang.classfile.ClassModel;
-import java.lang.classfile.ClassTransform;
-import java.lang.classfile.CodeBuilder;
-import java.lang.classfile.CodeElement;
-import java.lang.classfile.CodeTransform;
-import java.lang.classfile.MethodModel;
-import java.lang.classfile.Opcode;
-import java.lang.classfile.TypeKind;
-import java.lang.classfile.constantpool.ClassEntry;
-import java.lang.classfile.instruction.ConstantInstruction;
-import java.lang.classfile.instruction.InvokeDynamicInstruction;
-import java.lang.classfile.instruction.InvokeInstruction;
-import java.lang.constant.ClassDesc;
-import java.lang.constant.ConstantDesc;
-import java.lang.constant.ConstantDescs;
-import java.lang.constant.DirectMethodHandleDesc;
-import java.lang.constant.DynamicCallSiteDesc;
-import java.lang.constant.DynamicConstantDesc;
-import java.lang.constant.MethodHandleDesc;
-import java.lang.constant.MethodTypeDesc;
 import java.lang.instrument.ClassFileTransformer;
-import java.lang.reflect.AccessFlag;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -60,18 +55,30 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@link SecurityException} to stop the call. Method references and method handle constants that point at a
  * watched method are pointed at a generated method of the same class that makes the same checked call.</p>
  *
+ * <p>The bytecode library is ASM, moved into Guardio's own package by the build so that it cannot clash with the
+ * server's or a plugin's copy. The added code is straight-line and only uses new local variables, so every stack map
+ * frame the class already has stays true and none is recomputed: nothing here ever has to ask how two types are
+ * related, so no class is looked up or loaded. Stack and local sizes are set from fixed upper bounds.</p>
+ *
  * <p>Nothing here may run plugin code: the JVM does not call transformers for classes loaded by a thread that is
  * already inside a transform.</p>
  */
 public final class GateTransformer implements ClassFileTransformer {
 
-    private static final ClassDesc GATE = ClassDesc.of("com.fizz.pluginguard.rt.Gate");
-    private static final MethodTypeDesc CHECK = MethodTypeDesc.ofDescriptor(
-            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V");
-    private static final MethodTypeDesc CHECK_INVOKE = MethodTypeDesc.ofDescriptor(
-            "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;)V");
-    private static final MethodTypeDesc CHECK_NEW = MethodTypeDesc.ofDescriptor(
-            "(Ljava/lang/reflect/Constructor;[Ljava/lang/Object;Ljava/lang/String;)V");
+    private static final String GATE = "com/fizz/pluginguard/rt/Gate";
+    private static final String CHECK = "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V";
+    private static final String CHECK_INVOKE =
+            "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;)V";
+    private static final String CHECK_NEW =
+            "(Ljava/lang/reflect/Constructor;[Ljava/lang/Object;Ljava/lang/String;)V";
+    /** The most the gate call adds to the operand stack on top of what a method already has there. */
+    private static final int EXTRA_STACK = 4;
+    /**
+     * The newest class file version ASM reads. A newer one is read under this number and written back with its own:
+     * the format only grows, and whatever ASM really does not know (a new kind of constant, a new instruction) still
+     * makes it throw, so the class is refused.
+     */
+    private static final int NEWEST_KNOWN = Opcodes.V26;
     /** A method reference to one of these is judged when it is made. */
     private static final Set<String> MREF_KINDS =
             Set.of("exec", "exec-pb", "define", "native", "netcl", "attach", "compiler");
@@ -85,18 +92,12 @@ public final class GateTransformer implements ClassFileTransformer {
     private record Source(String jar, Path file, String bad) {
     }
 
-    private record Site(Opcode opcode, ClassDesc owner, String ownerName, String name, MethodTypeDesc type,
-                        boolean itf) {
-        static Site of(InvokeInstruction i) {
-            return new Site(i.opcode(), i.owner().asSymbol(), i.owner().asInternalName(), i.name().stringValue(),
-                    i.typeSymbol(), i.isInterface());
-        }
+    private record Site(int opcode, String owner, String name, String desc, boolean itf) {
     }
 
     private final Path serverRoot;
     private final Path pluginsDir;
     private final String selfSha;
-    private final GateHierarchy hierarchy;
     private final Provider sha;
     private final ClassLoader systemLoader = ClassLoader.getSystemClassLoader();
     private final ClassLoader platformLoader = ClassLoader.getPlatformClassLoader();
@@ -111,7 +112,6 @@ public final class GateTransformer implements ClassFileTransformer {
         this.serverRoot = canon(serverRoot.toPath());
         this.pluginsDir = canon(new File(serverRoot, "plugins").toPath());
         this.selfSha = selfSha;
-        this.hierarchy = new GateHierarchy(this.serverRoot);
         try {
             this.sha = MessageDigest.getInstance("SHA-256").getProvider(); // before any plugin can add a provider
         } catch (NoSuchAlgorithmException e) {
@@ -186,9 +186,6 @@ public final class GateTransformer implements ClassFileTransformer {
         }
         boolean written = Gate.wroteCode(real);
         if (!written && (ownLoader || isServerJar(real))) {
-            if (real.toString().endsWith(".jar")) {
-                hierarchy.seen(real);
-            }
             return null;
         }
         Facts f = Files.isRegularFile(real) ? facts(real) : null;
@@ -288,177 +285,231 @@ public final class GateTransformer implements ClassFileTransformer {
 
     // ---- rewriting -------------------------------------------------------------------------------
 
+    /** ASM's reader, also for a class file newer than it knows. */
+    private static ClassReader reader(byte[] bytes) {
+        int major = ((bytes[6] & 0xff) << 8) | (bytes[7] & 0xff);
+        if (major == 45 && ((bytes[4] & 0xff) << 8 | (bytes[5] & 0xff)) <= 2) {
+            // the JVM reads method code in a shorter layout for these; ASM would see other instructions than it runs
+            throw new IllegalArgumentException("class file version 45.0-45.2");
+        }
+        if (major <= NEWEST_KNOWN) {
+            return new ClassReader(bytes);
+        }
+        byte[] asKnown = bytes.clone();
+        asKnown[6] = 0;
+        asKnown[7] = (byte) NEWEST_KNOWN;
+        return new ClassReader(asKnown);
+    }
+
     private byte[] rewrite(String className, byte[] bytes, Source src) {
-        ClassModel cm = ClassFile.of().parse(bytes);
-        if (!hasTarget(cm, className)) {
+        ClassReader cr = reader(bytes);
+        ClassNode cn = new ClassNode();
+        cr.accept(cn, 0);
+        if (!hasTarget(cn, className)) {
             return null;
         }
-        // classes older than Java 6 have no stack map frames (and may use jsr, which cannot have them)
-        ClassFile cf = ClassFile.of(cm.majorVersion() < 50 ? ClassFile.StackMapsOption.DROP_STACK_MAPS
-                        : ClassFile.StackMapsOption.GENERATE_STACK_MAPS,
-                ClassFile.ClassHierarchyResolverOption.of(hierarchy.resolver(src.file)));
-        boolean itf = cm.flags().has(AccessFlag.INTERFACE);
-        Bridges bridges = new Bridges(ClassDesc.ofInternalName(className), itf, src.jar);
-        boolean outOfLine = !itf || cm.majorVersion() >= 52; // old interfaces cannot have private methods
-        String jar = src.jar;
-        CodeTransform code = (b, e) -> {
-            if (e instanceof InvokeInstruction i) {
-                GateRules.Rule r = ruleOf(i);
-                if (r != null && usable(r, i.typeSymbol())) {
-                    Site site = Site.of(i);
-                    if (OUT_OF_LINE.contains(r.kind())) {
-                        if (site.opcode == Opcode.INVOKESPECIAL) {
-                            b.with(e); // super.put(...) in a subclass is never the system properties object
-                            return;
-                        }
-                        if (outOfLine) {
-                            bridges.call(b, site, r);
-                            return;
-                        }
+        int major = ((bytes[6] & 0xff) << 8) | (bytes[7] & 0xff);
+        cn.version = ((bytes[4] & 0xff) << 24) | ((bytes[5] & 0xff) << 16) | major;
+        boolean itf = (cn.access & Opcodes.ACC_INTERFACE) != 0;
+        Bridges bridges = new Bridges(className, itf, src.jar);
+        boolean outOfLine = !itf || major >= 52; // old interfaces cannot have private methods
+        for (MethodNode m : cn.methods) {
+            instrument(m, bridges, outOfLine, src.jar);
+            if (major < 50) { // classes older than Java 6 have no stack map frames
+                for (AbstractInsnNode i : m.instructions.toArray()) {
+                    if (i instanceof FrameNode) {
+                        m.instructions.remove(i);
                     }
-                    emit(b, site, r, jar, () -> b.with(i));
-                    return;
-                }
-            } else if (e instanceof InvokeDynamicInstruction d) {
-                String k = refKind(d);
-                if (k != null) {
-                    b.ldc("mref:" + k).aconst_null().aconst_null().ldc(jar).invokestatic(GATE, "check", CHECK);
-                } else {
-                    List<ConstantDesc> args = d.bootstrapArgs().stream().map(bridges::rewrite).toList();
-                    if (!args.equals(d.bootstrapArgs())) {
-                        b.invokedynamic(DynamicCallSiteDesc.of(d.bootstrapMethod(),
-                                d.name().stringValue(), d.typeSymbol(), args.toArray(new ConstantDesc[0])));
-                        return;
-                    }
-                }
-            } else if (e instanceof ConstantInstruction.LoadConstantInstruction c) {
-                ConstantDesc now = bridges.rewrite(c.constantValue());
-                if (!now.equals(c.constantValue())) {
-                    b.ldc(now);
-                    return;
                 }
             }
-            b.with(e);
-        };
-        byte[] out = cf.transformClass(cm, ClassTransform.transformingMethodBodies(code)
-                .andThen(ClassTransform.endHandler(bridges::addTo)));
-        if (announced.add(jar)) {
-            Gate.sayLater(Gate.PREFIX + "WATCHING " + jar);
+        }
+        bridges.addTo(cn);
+        ClassWriter cw = new ClassWriter(cr, 0);
+        cn.accept(cw);
+        byte[] out = cw.toByteArray();
+        if (announced.add(src.jar)) {
+            Gate.sayLater(Gate.PREFIX + "WATCHING " + src.jar);
         }
         return out;
+    }
+
+    /** Puts the gate in front of every watched call of one method. */
+    private void instrument(MethodNode m, Bridges bridges, boolean outOfLine, String jar) {
+        if (m.instructions.size() == 0) {
+            return;
+        }
+        int base = m.maxLocals; // the gate's own local variables start after the method's
+        int used = 0;
+        for (AbstractInsnNode insn : m.instructions.toArray()) {
+            if (insn instanceof MethodInsnNode i) {
+                GateRules.Rule r = ruleOf(i);
+                if (r == null || !usable(r, i.desc)) {
+                    continue;
+                }
+                Site site = new Site(i.getOpcode(), i.owner, i.name, i.desc, i.itf);
+                if (OUT_OF_LINE.contains(r.kind())) {
+                    if (site.opcode == Opcodes.INVOKESPECIAL) {
+                        continue; // super.put(...) in a subclass is never the system properties object
+                    }
+                    if (outOfLine) {
+                        m.instructions.set(i, bridges.call(site, r));
+                        continue;
+                    }
+                }
+                InsnList gate = new InsnList();
+                used = Math.max(used, gate(gate, site, r, jar, base));
+                m.instructions.insertBefore(i, gate);
+            } else if (insn instanceof InvokeDynamicInsnNode d) {
+                String k = refKind(d);
+                if (k != null) {
+                    InsnList gate = new InsnList();
+                    gate.add(new LdcInsnNode("mref:" + k));
+                    gate.add(new InsnNode(Opcodes.ACONST_NULL));
+                    gate.add(new InsnNode(Opcodes.ACONST_NULL));
+                    gate.add(new LdcInsnNode(jar));
+                    gate.add(gateCall("check", CHECK));
+                    m.instructions.insertBefore(d, gate);
+                } else {
+                    Object[] args = d.bsmArgs.clone();
+                    for (int k2 = 0; k2 < args.length; k2++) {
+                        args[k2] = bridges.rewrite(args[k2]);
+                    }
+                    d.bsmArgs = args;
+                }
+            } else if (insn instanceof LdcInsnNode c) {
+                c.cst = bridges.rewrite(c.cst);
+            }
+        }
+        m.maxStack = Math.min(0xffff, m.maxStack + EXTRA_STACK);
+        m.maxLocals = base + used;
     }
 
     /** The generated methods of one class: a watched call made from a method of its own. */
     private final class Bridges {
 
-        private record Body(MethodTypeDesc type, Site site, GateRules.Rule rule) {
+        private record Body(String desc, Site site, GateRules.Rule rule) {
         }
 
-        private final ClassDesc self;
+        private final String self;
         private final boolean itf;
         private final String jar;
         private final Map<String, Body> bodies = new LinkedHashMap<>();
         private final Map<String, String> names = new java.util.HashMap<>();
 
-        Bridges(ClassDesc self, boolean itf, String jar) {
+        Bridges(String self, boolean itf, String jar) {
             this.self = self;
             this.itf = itf;
             this.jar = jar;
         }
 
-        private String method(Site site, GateRules.Rule r, MethodTypeDesc type) {
-            return names.computeIfAbsent(site.opcode + " " + site.ownerName + "." + site.name + type.descriptorString(),
-                    k -> {
-                        String n = "guardio$gate$" + bodies.size();
-                        bodies.put(n, new Body(type, site, r));
-                        return n;
-                    });
+        private String method(Site site, GateRules.Rule r, String desc) {
+            return names.computeIfAbsent(site.opcode + " " + site.owner + "." + site.name + desc, k -> {
+                String n = "guardio$gate$" + bodies.size();
+                bodies.put(n, new Body(desc, site, r));
+                return n;
+            });
         }
 
-        /** Replaces the call in {@code b}: the operands are already on the stack. */
-        void call(CodeBuilder b, Site site, GateRules.Rule r) {
-            MethodTypeDesc type = site.opcode == Opcode.INVOKESTATIC ? site.type
-                    : site.type.insertParameterTypes(0, site.owner);
-            b.invokestatic(self, method(site, r, type), type, itf);
+        /** What replaces the call: the operands are already on the stack. */
+        MethodInsnNode call(Site site, GateRules.Rule r) {
+            String desc = site.opcode == Opcodes.INVOKESTATIC ? site.desc : withReceiver(site.owner, site.desc);
+            return new MethodInsnNode(Opcodes.INVOKESTATIC, self, method(site, r, desc), desc, itf);
         }
 
         /** A constant that names a watched method is pointed at the generated method instead. */
-        ConstantDesc rewrite(ConstantDesc c) {
-            if (c instanceof DirectMethodHandleDesc mh) {
-                Opcode op = switch (mh.kind()) {
-                    case STATIC, INTERFACE_STATIC -> Opcode.INVOKESTATIC;
-                    case VIRTUAL -> Opcode.INVOKEVIRTUAL;
-                    case INTERFACE_VIRTUAL -> Opcode.INVOKEINTERFACE;
-                    case CONSTRUCTOR -> Opcode.INVOKESPECIAL;
-                    default -> null;
+        Object rewrite(Object c) {
+            if (c instanceof Handle mh) {
+                int op = switch (mh.getTag()) {
+                    case Opcodes.H_INVOKESTATIC -> Opcodes.INVOKESTATIC;
+                    case Opcodes.H_INVOKEVIRTUAL -> Opcodes.INVOKEVIRTUAL;
+                    case Opcodes.H_INVOKEINTERFACE -> Opcodes.INVOKEINTERFACE;
+                    case Opcodes.H_NEWINVOKESPECIAL -> Opcodes.INVOKESPECIAL;
+                    default -> -1;
                 };
-                String owner = internalName(mh.owner());
-                GateRules.Rule r = op == null ? null : GateRules.find(owner, mh.methodName(), mh.lookupDescriptor());
-                if (r == null) {
+                GateRules.Rule r = op < 0 ? null : GateRules.find(mh.getOwner(), mh.getName(), mh.getDesc());
+                if (r == null || !usable(r, mh.getDesc())
+                        || r.kind().equals("guardio-api") && mh.getOwner().equals(self)) {
                     return c;
                 }
-                MethodTypeDesc plain = MethodTypeDesc.ofDescriptor(mh.lookupDescriptor());
-                if (!usable(r, plain) || r.kind().equals("guardio-api") && owner.equals(internalName(self))) {
-                    return c;
-                }
-                MethodTypeDesc type = mh.invocationType();
-                Site site = new Site(op, mh.owner(), owner, mh.methodName(), plain,
-                        mh.kind() == DirectMethodHandleDesc.Kind.INTERFACE_STATIC || op == Opcode.INVOKEINTERFACE);
-                return MethodHandleDesc.ofMethod(itf ? DirectMethodHandleDesc.Kind.INTERFACE_STATIC
-                        : DirectMethodHandleDesc.Kind.STATIC, self, method(site, r, type), type);
+                // the type the handle is invoked with: the receiver comes first, a constructor returns its class
+                String type = switch (op) {
+                    case Opcodes.INVOKESTATIC -> mh.getDesc();
+                    case Opcodes.INVOKESPECIAL ->
+                            Type.getMethodDescriptor(typeOf(mh.getOwner()), Type.getArgumentTypes(mh.getDesc()));
+                    default -> withReceiver(mh.getOwner(), mh.getDesc());
+                };
+                Site site = new Site(op, mh.getOwner(), mh.getName(), mh.getDesc(),
+                        op == Opcodes.INVOKESTATIC && mh.isInterface() || op == Opcodes.INVOKEINTERFACE);
+                return new Handle(Opcodes.H_INVOKESTATIC, self, method(site, r, type), type, itf);
             }
-            if (c instanceof DynamicConstantDesc<?> d) {
-                List<ConstantDesc> old = d.bootstrapArgsList();
-                List<ConstantDesc> now = old.stream().map(this::rewrite).toList();
-                return now.equals(old) ? c : DynamicConstantDesc.ofNamed(d.bootstrapMethod(), d.constantName(),
-                        d.constantType(), now.toArray(new ConstantDesc[0]));
+            if (c instanceof ConstantDynamic d) {
+                Object[] now = new Object[d.getBootstrapMethodArgumentCount()];
+                boolean changed = false;
+                for (int k = 0; k < now.length; k++) {
+                    Object old = d.getBootstrapMethodArgument(k);
+                    now[k] = rewrite(old);
+                    changed |= now[k] != old;
+                }
+                return changed ? new ConstantDynamic(d.getName(), d.getDescriptor(), d.getBootstrapMethod(), now) : c;
             }
             return c;
         }
 
-        void addTo(ClassBuilder cb) {
-            bodies.forEach((name, body) -> cb.withMethodBody(name, body.type,
-                    ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC, c -> {
-                        Site s = body.site;
-                        boolean ctor = s.name.equals("<init>");
-                        if (ctor) {
-                            c.new_(s.owner).dup();
-                        }
-                        for (int k = 0; k < body.type.parameterCount(); k++) {
-                            c.loadLocal(TypeKind.from(body.type.parameterType(k)), c.parameterSlot(k));
-                        }
-                        emit(c, s, body.rule, jar,
-                                () -> c.invoke(s.opcode, s.owner, s.name, s.type, s.itf));
-                        c.return_(TypeKind.from(body.type.returnType()));
-                    }));
+        void addTo(ClassNode cn) {
+            bodies.forEach((name, body) -> {
+                Site s = body.site;
+                boolean ctor = s.name.equals("<init>");
+                MethodNode m = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                        name, body.desc, null, null);
+                InsnList code = m.instructions;
+                if (ctor) {
+                    code.add(new TypeInsnNode(Opcodes.NEW, s.owner));
+                    code.add(new InsnNode(Opcodes.DUP));
+                }
+                int params = 0;
+                for (Type t : Type.getArgumentTypes(body.desc)) {
+                    code.add(new VarInsnNode(t.getOpcode(Opcodes.ILOAD), params));
+                    params += t.getSize();
+                }
+                int used = gate(code, s, body.rule, jar, params);
+                code.add(new MethodInsnNode(s.opcode, s.owner, s.name, s.desc, s.itf));
+                code.add(new InsnNode(Type.getReturnType(body.desc).getOpcode(Opcodes.IRETURN)));
+                m.maxLocals = params + used;
+                m.maxStack = (ctor ? 2 : 0) + params + EXTRA_STACK;
+                cn.methods.add(m);
+            });
         }
     }
 
-    private static String internalName(ClassDesc c) {
-        String d = c.descriptorString();
-        return d.charAt(0) == 'L' ? d.substring(1, d.length() - 1) : d;
+    private static Type typeOf(String internalName) {
+        return Type.getObjectType(internalName);
     }
 
-    private static boolean hasTarget(ClassModel cm, String className) {
+    private static String withReceiver(String owner, String desc) {
+        List<Type> args = new ArrayList<>();
+        args.add(typeOf(owner));
+        args.addAll(List.of(Type.getArgumentTypes(desc)));
+        return Type.getMethodDescriptor(Type.getReturnType(desc), args.toArray(new Type[0]));
+    }
+
+    private static boolean hasTarget(ClassNode cn, String className) {
         if (className.startsWith("com/fizz/pluginguard/rt/")) {
             return false;
         }
-        for (MethodModel m : cm.methods()) {
-            var code = m.code();
-            if (code.isEmpty()) {
-                continue;
-            }
-            for (CodeElement e : code.get()) {
-                if (e instanceof InvokeInstruction i) {
+        for (MethodNode m : cn.methods) {
+            for (AbstractInsnNode e : m.instructions) {
+                if (e instanceof MethodInsnNode i) {
                     GateRules.Rule r = ruleOf(i);
-                    if (r != null && usable(r, i.typeSymbol())) {
+                    if (r != null && usable(r, i.desc)) {
                         return true;
                     }
-                } else if (e instanceof InvokeDynamicInstruction d && d.bootstrapArgs().stream()
-                        .anyMatch(GateTransformer::namesWatched)) {
-                    return true;
-                } else if (e instanceof ConstantInstruction.LoadConstantInstruction c
-                        && namesWatched(c.constantValue())) {
+                } else if (e instanceof InvokeDynamicInsnNode d) {
+                    for (Object arg : d.bsmArgs) {
+                        if (namesWatched(arg)) {
+                            return true;
+                        }
+                    }
+                } else if (e instanceof LdcInsnNode c && namesWatched(c.cst)) {
                     return true;
                 }
             }
@@ -466,34 +517,41 @@ public final class GateTransformer implements ClassFileTransformer {
         return false;
     }
 
-    private static boolean namesWatched(ConstantDesc c) {
-        if (c instanceof DirectMethodHandleDesc mh) {
-            return GateRules.find(internalName(mh.owner()), mh.methodName(), mh.lookupDescriptor()) != null;
+    private static boolean namesWatched(Object c) {
+        if (c instanceof Handle mh) {
+            return GateRules.find(mh.getOwner(), mh.getName(), mh.getDesc()) != null;
         }
-        return c instanceof DynamicConstantDesc<?> d
-                && d.bootstrapArgsList().stream().anyMatch(GateTransformer::namesWatched);
+        if (c instanceof ConstantDynamic d) {
+            for (int k = 0; k < d.getBootstrapMethodArgumentCount(); k++) {
+                if (namesWatched(d.getBootstrapMethodArgument(k))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
-    private static GateRules.Rule ruleOf(InvokeInstruction i) {
-        return GateRules.find(i.owner().asInternalName(), i.name().stringValue(), i.type().stringValue());
+    private static GateRules.Rule ruleOf(MethodInsnNode i) {
+        return GateRules.find(i.owner, i.name, i.desc);
     }
 
-    private static boolean usable(GateRules.Rule r, MethodTypeDesc type) {
-        return !GateRules.needsPath(r.kind()) || GateRules.resolve(r.selA(), paramDescs(type)) != GateRules.NONE;
+    private static boolean usable(GateRules.Rule r, String desc) {
+        return !GateRules.needsPath(r.kind()) || GateRules.resolve(r.selA(), paramDescs(desc)) != GateRules.NONE;
     }
 
-    private static List<String> paramDescs(MethodTypeDesc t) {
-        List<String> l = new ArrayList<>(t.parameterCount());
-        for (int k = 0; k < t.parameterCount(); k++) {
-            l.add(t.parameterType(k).descriptorString());
+    private static List<String> paramDescs(String desc) {
+        Type[] args = Type.getArgumentTypes(desc);
+        List<String> l = new ArrayList<>(args.length);
+        for (Type t : args) {
+            l.add(t.getDescriptor());
         }
         return l;
     }
 
-    private static String refKind(InvokeDynamicInstruction d) {
-        for (ConstantDesc c : d.bootstrapArgs()) {
-            if (c instanceof DirectMethodHandleDesc mh) {
-                GateRules.Rule r = GateRules.find(internalName(mh.owner()), mh.methodName(), mh.lookupDescriptor());
+    private static String refKind(InvokeDynamicInsnNode d) {
+        for (Object c : d.bsmArgs) {
+            if (c instanceof Handle mh) {
+                GateRules.Rule r = GateRules.find(mh.getOwner(), mh.getName(), mh.getDesc());
                 if (r != null && MREF_KINDS.contains(r.kind())) {
                     return r.kind();
                 }
@@ -502,63 +560,90 @@ public final class GateTransformer implements ClassFileTransformer {
         return null;
     }
 
-    /** Emits the gate call and then the original call. The operands of the call are on the stack. */
-    private static void emit(CodeBuilder b, Site site, GateRules.Rule r, String jar, Runnable original) {
-        MethodTypeDesc t = site.type;
-        Opcode op = site.opcode;
-        boolean hasRecv = op == Opcode.INVOKEVIRTUAL || op == Opcode.INVOKEINTERFACE
-                || (op == Opcode.INVOKESPECIAL && !site.name.equals("<init>"));
-        int n = t.parameterCount();
-        TypeKind[] tk = new TypeKind[n];
+    private static MethodInsnNode gateCall(String name, String desc) {
+        return new MethodInsnNode(Opcodes.INVOKESTATIC, GATE, name, desc, false);
+    }
+
+    /**
+     * Appends the gate call to {@code out}. The operands of the call are on the stack: they are put into local
+     * variables from {@code base} on, shown to the gate and put back.
+     *
+     * @return how many local variable slots that took
+     */
+    private static int gate(InsnList out, Site site, GateRules.Rule r, String jar, int base) {
+        int op = site.opcode;
+        boolean hasRecv = op == Opcodes.INVOKEVIRTUAL || op == Opcodes.INVOKEINTERFACE
+                || (op == Opcodes.INVOKESPECIAL && !site.name.equals("<init>"));
+        Type[] t = Type.getArgumentTypes(site.desc);
+        int n = t.length;
         int[] slot = new int[n];
+        int next = base;
         for (int k = n - 1; k >= 0; k--) {
-            tk[k] = TypeKind.from(t.parameterType(k));
-            slot[k] = b.allocateLocal(tk[k]);
-            b.storeLocal(tk[k], slot[k]);
+            slot[k] = next;
+            next += t[k].getSize();
+            out.add(new VarInsnNode(t[k].getOpcode(Opcodes.ISTORE), slot[k]));
         }
         int recv = -1;
         if (hasRecv) {
-            recv = b.allocateLocal(TypeKind.REFERENCE);
-            b.storeLocal(TypeKind.REFERENCE, recv);
+            recv = next++;
+            out.add(new VarInsnNode(Opcodes.ASTORE, recv));
         }
-        List<String> pd = paramDescs(t);
+        List<String> pd = paramDescs(site.desc);
         String kind = r.kind();
         if (kind.equals("minvoke") && hasRecv && n == 2) {
-            b.aload(recv).aload(slot[0]).aload(slot[1]).ldc(jar).invokestatic(GATE, "checkInvoke", CHECK_INVOKE);
+            load(out, recv);
+            load(out, slot[0]);
+            load(out, slot[1]);
+            out.add(new LdcInsnNode(jar));
+            out.add(gateCall("checkInvoke", CHECK_INVOKE));
         } else if (kind.equals("cnew") && hasRecv && n == 1) {
-            b.aload(recv).aload(slot[0]).ldc(jar).invokestatic(GATE, "checkNew", CHECK_NEW);
+            load(out, recv);
+            load(out, slot[0]);
+            out.add(new LdcInsnNode(jar));
+            out.add(gateCall("checkNew", CHECK_NEW));
         } else if (kind.equals("minvoke") || kind.equals("cnew")) {
             // unexpected shape (varargs bridge): nothing to forward
-            b.ldc("none").aconst_null().aconst_null().ldc(jar).invokestatic(GATE, "check", CHECK);
+            out.add(new LdcInsnNode("none"));
+            out.add(new InsnNode(Opcodes.ACONST_NULL));
+            out.add(new InsnNode(Opcodes.ACONST_NULL));
+            out.add(new LdcInsnNode(jar));
+            out.add(gateCall("check", CHECK));
         } else {
-            b.ldc(kind);
+            out.add(new LdcInsnNode(kind));
             if (kind.equals("guardio-api") || kind.equals("compiler") || kind.equals("stop-all")) {
-                b.ldc(site.ownerName + "." + site.name);
+                out.add(new LdcInsnNode(site.owner + "." + site.name));
             } else {
-                operand(b, GateRules.resolve(r.selA(), pd), recv, tk, slot);
+                operand(out, GateRules.resolve(r.selA(), pd), recv, t, slot);
             }
-            operand(b, GateRules.resolve(r.selB(), pd), recv, tk, slot);
-            b.ldc(jar).invokestatic(GATE, "check", CHECK);
+            operand(out, GateRules.resolve(r.selB(), pd), recv, t, slot);
+            out.add(new LdcInsnNode(jar));
+            out.add(gateCall("check", CHECK));
         }
         if (hasRecv) {
-            b.aload(recv);
+            load(out, recv);
         }
         for (int k = 0; k < n; k++) {
-            b.loadLocal(tk[k], slot[k]);
+            out.add(new VarInsnNode(t[k].getOpcode(Opcodes.ILOAD), slot[k]));
         }
-        original.run();
+        return next - base;
     }
 
-    private static void operand(CodeBuilder b, int idx, int recv, TypeKind[] tk, int[] slot) {
+    private static void load(InsnList out, int slot) {
+        out.add(new VarInsnNode(Opcodes.ALOAD, slot));
+    }
+
+    private static void operand(InsnList out, int idx, int recv, Type[] t, int[] slot) {
+        int sort = idx >= 0 && idx < t.length ? t[idx].getSort() : -1;
         if (idx == GateRules.RECV && recv >= 0) {
-            b.aload(recv);
-        } else if (idx >= 0 && idx < tk.length && tk[idx] == TypeKind.REFERENCE) {
-            b.aload(slot[idx]);
-        } else if (idx >= 0 && idx < tk.length && tk[idx] == TypeKind.INT) {
-            b.iload(slot[idx]).invokestatic(ConstantDescs.CD_Integer, "valueOf",
-                    MethodTypeDesc.of(ConstantDescs.CD_Integer, ConstantDescs.CD_int));
+            load(out, recv);
+        } else if (sort == Type.OBJECT || sort == Type.ARRAY) {
+            load(out, slot[idx]);
+        } else if (sort == Type.INT) {
+            out.add(new VarInsnNode(Opcodes.ILOAD, slot[idx]));
+            out.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf",
+                    "(I)Ljava/lang/Integer;", false));
         } else {
-            b.aconst_null();
+            out.add(new InsnNode(Opcodes.ACONST_NULL));
         }
     }
 
@@ -570,15 +655,15 @@ public final class GateTransformer implements ClassFileTransformer {
      */
     private static byte[] refusal(String className, byte[] original, String jar, String why) {
         try {
-            ClassDesc sup = ConstantDescs.CD_Object;
-            List<ClassDesc> interfaces = List.of();
+            String sup = "java/lang/Object";
+            String[] interfaces = {};
             boolean itf = false;
             try {
-                ClassModel cm = ClassFile.of().parse(original);
-                boolean isInterface = cm.flags().has(AccessFlag.INTERFACE);
-                List<ClassDesc> found = cm.interfaces().stream().map(ClassEntry::asSymbol).toList();
-                if (!isInterface) {
-                    sup = cm.superclass().map(ClassEntry::asSymbol).orElse(ConstantDescs.CD_Object);
+                ClassReader cr = reader(original);
+                boolean isInterface = (cr.getAccess() & Opcodes.ACC_INTERFACE) != 0;
+                String[] found = cr.getInterfaces();
+                if (!isInterface && cr.getSuperName() != null) {
+                    sup = cr.getSuperName();
                 }
                 itf = isInterface;
                 interfaces = found;
@@ -588,21 +673,21 @@ public final class GateTransformer implements ClassFileTransformer {
             String message = "Guardio could not check this class: " + className.replace('/', '.') + " (" + jar + "). "
                     + why + " It was refused and has not run. See runtime-gate-unchecked in guardio/guardio.properties.";
             String text = message.length() > 1000 ? message.substring(0, 1000) : message;
-            ClassDesc error = ClassDesc.of("java.lang.SecurityException");
-            boolean isItf = itf;
-            ClassDesc parent = sup;
-            List<ClassDesc> ifs = interfaces;
-            return ClassFile.of().build(ClassDesc.ofInternalName(className), cb -> {
-                cb.withFlags(isItf ? ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT
-                        : ClassFile.ACC_PUBLIC | ClassFile.ACC_SUPER);
-                cb.withSuperclass(parent);
-                cb.withInterfaceSymbols(ifs);
-                cb.withMethodBody("<clinit>", ConstantDescs.MTD_void, ClassFile.ACC_STATIC, c -> c
-                        .new_(error).dup().ldc(text)
-                        .invokespecial(error, "<init>",
-                                MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String))
-                        .athrow());
-            });
+            ClassWriter cw = new ClassWriter(0);
+            cw.visit(Opcodes.V17, itf ? Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT
+                    : Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, className, null, sup, interfaces);
+            MethodVisitor mv = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+            mv.visitCode();
+            mv.visitTypeInsn(Opcodes.NEW, "java/lang/SecurityException");
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitLdcInsn(text);
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/SecurityException", "<init>",
+                    "(Ljava/lang/String;)V", false);
+            mv.visitInsn(Opcodes.ATHROW);
+            mv.visitMaxs(3, 0);
+            mv.visitEnd();
+            cw.visitEnd();
+            return cw.toByteArray();
         } catch (Throwable t) {
             return new byte[]{0};
         }

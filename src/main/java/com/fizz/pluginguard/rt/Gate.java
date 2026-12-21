@@ -288,7 +288,9 @@ public final class Gate {
 
     private static void background(String name, Runnable task) {
         // no inherited thread locals: their childValue() would run plugin code on the thread that is transforming
-        Thread.ofPlatform().name(name).daemon(true).inheritInheritableThreadLocals(false).start(task);
+        Thread t = new Thread(null, task, name, 0, false);
+        t.setDaemon(true);
+        t.start();
     }
 
     /** The last line the gate logged (for tests). */
@@ -374,6 +376,7 @@ public final class Gate {
                     }
                 }
                 case "sysprops" -> decide(jar, GUARDIO_CMD, "replace all system properties");
+                case "secman" -> decide(jar, GUARDIO_CMD, "install a security manager");
                 case "props" -> {
                     if (a == System.getProperties() && isGuardioKey(b)) {
                         decide(jar, GUARDIO_CMD, "change system property " + b);
@@ -864,7 +867,8 @@ public final class Gate {
                         case "netcl", "addurl" -> decide(jar, NET_CL, what);
                         case "tool", "service" -> decide(jar, DEFINE, what);
                         case "mbean" -> decide(jar, ATTACH, what);
-                        case "sysprop", "sysprops", "stop", "stop-all", "stop-task" -> decide(jar, GUARDIO_CMD, what);
+                        case "sysprop", "sysprops", "secman", "stop", "stop-all", "stop-task" ->
+                                decide(jar, GUARDIO_CMD, what);
                         default -> { /* nothing sensitive */ }
                     }
                 }
