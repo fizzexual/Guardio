@@ -129,8 +129,31 @@ public final class GateTransformer implements ClassFileTransformer {
         if (selfSha != null && selfSha.equals(Hashing.sha256(f))) {
             return new Info(name, mt, sz, false); // Guardio's own jar, byte for byte
         }
-        Gate.registerJar(name, real);
+        Gate.registerJar(name, real, pluginName(f));
         return new Info(name, mt, sz, true);
+    }
+
+    private static final java.util.regex.Pattern NAME = java.util.regex.Pattern.compile(
+            "^name\\s*:\\s*['\"]?([^'\"\\r\\n#]+?)['\"]?\\s*(#.*)?$", java.util.regex.Pattern.MULTILINE);
+
+    /** The "name:" of plugin.yml / paper-plugin.yml (that is the plugin's data folder), or null if there is none. */
+    static String pluginName(File jar) {
+        try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(jar)) {
+            for (String entry : new String[]{"paper-plugin.yml", "plugin.yml"}) {
+                java.util.zip.ZipEntry e = z.getEntry(entry);
+                if (e != null && e.getSize() < 1_000_000) {
+                    try (java.io.InputStream in = z.getInputStream(e)) {
+                        var m = NAME.matcher(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+                        if (m.find()) {
+                            return m.group(1).trim();
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // no readable descriptor: the jar file name is used
+        }
+        return null;
     }
 
     private byte[] rewrite(ClassLoader loader, String className, byte[] bytes, String jar) {

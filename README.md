@@ -212,6 +212,24 @@ rewritten code asks the gate, which allows it, logs it, or throws `SecurityExcep
 | `guardio-command` | dispatching/chatting/executing `guardio`, `pluginguard` or their plugin.yml aliases; disabling Guardio; calling or reflecting on `com.fizz.pluginguard.*` | block |
 | `attach-agent`, `load-plugin` | `VirtualMachine.attach`; `PluginManager.loadPlugin(s)` | block |
 
+**Defaults for a plugin's own data folder** (the folder is `plugins/<name>`, where `<name>` is the `name:` in the jar's
+`plugin.yml` / `paper-plugin.yml`, or the jar file name without `.jar` if there is none). Library downloaders (LuckPerms,
+libby-style loaders) write jars there and load them, so that is logged, not blocked:
+
+| what plugin X does | result in block mode |
+|---|---|
+| writes a jar or script inside `plugins/<X>/...` | SEEN `jar-write-own-folder`, the write goes ahead |
+| loads (file URLClassLoader / `System.load`) a file it wrote into `plugins/<X>/...` | SEEN `dropped-code-load-own-folder`, goes ahead (`System.load` still needs `native-load`) |
+| writes a jar to `plugins/` top level, `plugins/<other plugin>/...`, the server root, `libraries/`, a launch script outside its own folder | BLOCKED `jar-write` |
+| writes to `guardio/` | BLOCKED `guardio-write` |
+| loads a file it wrote anywhere else | BLOCKED `dropped-code-load` |
+| escapes its folder with `..` or a look-alike name (`plugins/XTwo`); a symlinked folder has no own folder (symlink case untested here) | BLOCKED, the canonical path is what counts |
+| is named `update` or `.paper-remapped` | no own folder (Paper installs jars from `plugins/update/`) |
+
+Jars nested in plugin folders (`plugins/<X>/libs/*.jar`) are scanned by the pre-load scan (`Roots` walks `plugins/`
+recursively) and the real-time file watcher registers subfolders as they appear, so a jar dropped there is scanned too.
+Two plugins cannot share a name (Paper refuses the second), so one plugin cannot claim another's folder while both load.
+
 Writes are caught for `FileOutputStream/FileWriter/PrintWriter/PrintStream/Formatter/FileHandler`, `RandomAccessFile`
 (with `w`), `Files.write/writeString/newOutputStream/newBufferedWriter/newByteChannel/copy/move/delete/createFile`,
 `FileChannel.open`, `File.delete/renameTo/createNewFile`, with `..`, upper-case extensions and the

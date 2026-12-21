@@ -106,6 +106,8 @@ public final class GateTest {
                 public static Object zipfs(String p) throws Exception { try (FileSystem fs = FileSystems.newFileSystem(Path.of(p))) { return "ok"; } }
                 public static Object netLoader() throws Exception { new URLClassLoader(new URL[]{new URL("http://127.0.0.1:9/x.jar")}).close(); return "ok"; }
                 public static Object netLoaderNew() throws Exception { URLClassLoader.newInstance(new URL[]{new URL("https://example.invalid/x.jar")}).close(); return "ok"; }
+                public static Object loadFrom(String jar, String cn) throws Exception {
+                    try (URLClassLoader l = new URLClassLoader(new URL[]{new File(jar).toURI().toURL()}, null)) { return l.loadClass(cn).getName(); } }
                 public static Object fileLoader(String p) throws Exception { new URLClassLoader(new URL[]{new File(p).toURI().toURL()}, null).close(); return "ok"; }
                 public static Object define(byte[] b) throws Exception {
                     ClassLoader cl = new ClassLoader(null) { Class<?> d(byte[] x) { return defineClass(null, x, 0, x.length); } };
@@ -187,6 +189,9 @@ public final class GateTest {
         Path remapped = jar(pluginDir, plugins.resolve(".paper-remapped").resolve("Remap.jar"));
         Path outside = jar(pluginDir, work.resolve("elsewhere").resolve("Outside.jar"));
         Path selfCopy = jar(pluginDir, plugins.resolve("guardio-copy.jar"));
+        Path named = jar(pluginDir, plugins.resolve("Named.jar"), "plugin.yml", "name: Custom # the data folder is plugins/Custom\nmain: fx.Actions\n");
+        Path paperStyle = jar(pluginDir, plugins.resolve("PaperStyle.jar"), "paper-plugin.yml", "name: 'PaperOne'\nmain: fx.Actions\n");
+        Path upd = jar(pluginDir, plugins.resolve("Upd.jar"), "plugin.yml", "name: update\nmain: fx.Actions\n");
 
         Gate.configure(server.toFile(), "block", "Trusted.jar:exec,network-classloader,define-class,native-load;"
                 + "Trusted.jar:jar-write,guardio-write,guardio-command", List.of("guard"));
@@ -261,6 +266,41 @@ public final class GateTest {
                 "RandomAccessFile 'r' on a plugin jar is allowed");
         check("ok".equals(A.getMethod("zipfs", String.class).invoke(null, evil.toString())),
                 "a plugin may open its OWN jar as a file system");
+
+        // --- a plugin's OWN data folder: libraries downloaded there are logged, not blocked
+        Path evilLibs = Files.createDirectories(plugins.resolve("Evil").resolve("libs"));
+        Path dep = evilLibs.resolve("dep.jar");
+        check("ok".equals(A.getMethod("copyTo", String.class, String.class).invoke(null, goodJar.toString(), dep.toString()))
+                && Files.exists(dep) && Files.size(dep) == Files.size(goodJar),
+                "jar written into the plugin's own folder (plugins/Evil/libs/) is NOT blocked and the file is there");
+        check(Gate.lastLine().equals("[Guardio-Gate] SEEN Evil.jar jar-write-own-folder write " + dep.toRealPath()), "...and logged as SEEN: " + Gate.lastLine());
+        check("fx.Actions".equals(A.getMethod("loadFrom", String.class, String.class).invoke(null, dep.toString(), "fx.Actions")),
+                "the plugin can load the jar it downloaded into its own folder (class loads)");
+        check(Files.readString(server.resolve("guardio").resolve("runtime-gate.log")).contains("SEEN Evil.jar dropped-code-load-own-folder"),
+                "...logged as SEEN dropped-code-load-own-folder in runtime-gate.log");
+        check("ok".equals(A.getMethod("writeStream", String.class).invoke(null, plugins.resolve("Evil").resolve("helper.sh").toString())),
+                "a script in the plugin's own folder is SEEN too");
+        blocked(A, "copyTo", "jar-write", "jar into ANOTHER plugin's folder (plugins/Victim/libs)", goodJar.toString(), plugins.resolve("Victim").resolve("libs").resolve("x.jar").toString());
+        blocked(A, "copyTo", "jar-write", "jar into plugins/ top level (plugins/evil.jar)", goodJar.toString(), plugins.resolve("evil.jar").toString());
+        blocked(A, "copyTo", "jar-write", "own folder escaped with .. (plugins/Evil/../Victim.jar)", goodJar.toString(), plugins.resolve("Evil").resolve("..").resolve("Victim.jar").toString());
+        blocked(A, "copyTo", "jar-write", "own folder escaped with libs/../../ (plugins/Other.jar)", goodJar.toString(), plugins.resolve("Evil").resolve("libs").resolve("..").resolve("..").resolve("Other.jar").toString());
+        blocked(A, "copyTo", "jar-write", "plugins/EvilTwo/ (name only starts like the own folder)", goodJar.toString(), plugins.resolve("EvilTwo").resolve("x.jar").toString());
+        blocked(A, "writeStream", "jar-write", "launch script outside its own folder", server.resolve("run.sh").toString());
+        blocked(A, "writeStream", "jar-write", "jar at the server root", server.resolve("x.jar").toString());
+        blocked(A, "deleteNio", "jar-write", "deleting ANOTHER plugin's jar", vp);
+        Class<?> NC = load(tf, api, named, "Named.jar").loader.loadClass("fx.Actions");
+        Files.createDirectories(plugins.resolve("Custom").resolve("libs"));
+        check("ok".equals(NC.getMethod("copyTo", String.class, String.class).invoke(null, goodJar.toString(), plugins.resolve("Custom").resolve("libs").resolve("a.jar").toString())),
+                "folder name comes from plugin.yml (Named.jar -> plugins/Custom/), 'name:' with a trailing comment");
+        blockedOn2(NC, "copyTo", "jar-write", "Named.jar may not use plugins/Named/ (the jar file name is not the folder when plugin.yml says otherwise)", goodJar.toString(), plugins.resolve("Named").resolve("libs").resolve("a.jar").toString());
+        Class<?> PC = load(tf, api, paperStyle, "PaperStyle.jar").loader.loadClass("fx.Actions");
+        Files.createDirectories(plugins.resolve("PaperOne"));
+        check("ok".equals(PC.getMethod("copyTo", String.class, String.class).invoke(null, goodJar.toString(), plugins.resolve("PaperOne").resolve("a.jar").toString())),
+                "folder name comes from paper-plugin.yml with a quoted name");
+        Class<?> UC = load(tf, api, upd, "Upd.jar").loader.loadClass("fx.Actions");
+        blockedOn2(UC, "copyTo", "jar-write", "a plugin named 'update' does not get plugins/update/ (Paper installs jars from there)", goodJar.toString(), plugins.resolve("update").resolve("x.jar").toString());
+        List<java.io.File> scanned = Roots.listJars(server.toFile(), Roots.DEFAULTS, server.resolve("guardio").toFile());
+        check(scanned.stream().anyMatch(f -> f.getName().equals("dep.jar")), "the static scanner's Roots.listJars includes plugins/Evil/libs/dep.jar (jars nested in plugin folders are scanned)");
 
         // --- guardio folder
         String gp = server.resolve("guardio").resolve("guardio.properties").toString();
@@ -527,6 +567,10 @@ public final class GateTest {
         blocked(c, method, category, what, arg);
     }
 
+    private static void blockedOn2(Class<?> c, String method, String category, String what, String... strArgs) throws Exception {
+        blocked(c, method, category, what, strArgs);
+    }
+
     private static void blockedOn(Class<?> c, String jar, String method, String category, String what) throws Exception {
         Method m = c.getMethod(method);
         expectBlocked(() -> m.invoke(null), category, what);
@@ -610,11 +654,20 @@ public final class GateTest {
     }
 
     private static Path jar(Path classes, Path out) throws IOException {
+        return jar(classes, out, null, null);
+    }
+
+    private static Path jar(Path classes, Path out, String descriptorName, String descriptor) throws IOException {
         Files.createDirectories(out.getParent());
         try (JarOutputStream jo = new JarOutputStream(Files.newOutputStream(out))) {
             jo.putNextEntry(new JarEntry("META-INF/id.txt")); // makes every jar a different file (same sha would mean "Guardio itself")
             jo.write(out.toString().getBytes(StandardCharsets.UTF_8));
             jo.closeEntry();
+            if (descriptorName != null) {
+                jo.putNextEntry(new JarEntry(descriptorName));
+                jo.write(descriptor.getBytes(StandardCharsets.UTF_8));
+                jo.closeEntry();
+            }
             try (var st = Files.walk(classes.resolve("fx"))) {
                 for (Path p : (Iterable<Path>) st.filter(Files::isRegularFile)::iterator) {
                     jo.putNextEntry(new JarEntry(classes.relativize(p).toString().replace('\\', '/')));

@@ -66,6 +66,8 @@ public final class Gate {
     private static volatile String lastLine = "";
 
     private static final Map<String, Path> JAR_PATHS = new ConcurrentHashMap<>();
+    private static final Map<String, String> PLUGIN_NAMES = new ConcurrentHashMap<>();
+    private static final Set<String> RESERVED_FOLDERS = Set.of("update", ".paper-remapped");
     private static final Set<String> WRITTEN = ConcurrentHashMap.newKeySet();
     private static final Map<String, Integer> SEEN_COUNT = new ConcurrentHashMap<>();
     private static final Set<String> NOTIFIED = ConcurrentHashMap.newKeySet();
@@ -130,7 +132,14 @@ public final class Gate {
     }
 
     public static void registerJar(String name, Path path) {
+        registerJar(name, path, null);
+    }
+
+    /** @param pluginName the name in the jar's plugin.yml / paper-plugin.yml; null = use the jar file name without .jar */
+    public static void registerJar(String name, Path path, String pluginName) {
         JAR_PATHS.put(name, canon(path));
+        String n = pluginName == null || pluginName.isBlank() ? name.replaceAll("(?i)\\.jar$", "") : pluginName.trim();
+        PLUGIN_NAMES.put(name, n);
     }
 
     /** The last line the gate logged (for tests). */
@@ -335,6 +344,10 @@ public final class Gate {
         for (URL u : urls) {
             Path p = urlPath(u);
             if (p != null && WRITTEN.contains(key(canon(p)))) {
+                if (ownFolderOf(jar, canon(p)) != null) {
+                    info(jar, "dropped-code-load-own-folder", p.toString());
+                    continue;
+                }
                 decide(jar, DROPPED, "file written by this server run: " + p);
                 return;
             }
@@ -375,8 +388,12 @@ public final class Gate {
         String target = a == null ? "foreign linker" : describe(a);
         Path p = a == null ? null : resolve(a);
         if (p != null && WRITTEN.contains(key(p))) {
-            decide(jar, DROPPED, "native library written by this server run: " + target);
-            return;
+            if (ownFolderOf(jar, p) != null) {
+                info(jar, "dropped-code-load-own-folder", target);
+            } else {
+                decide(jar, DROPPED, "native library written by this server run: " + target);
+                return;
+            }
         }
         decide(jar, NATIVE, target);
     }
@@ -422,12 +439,36 @@ public final class Gate {
         }
         String name = c.getFileName() == null ? "" : c.getFileName().toString().toLowerCase(Locale.ROOT);
         if (root != null && c.startsWith(root) && isExecutableName(name)) {
-            decide(jar, JAR_WRITE, verb + " " + c);
-            return;
+            if (ownFolderOf(jar, c) != null) {
+                // libraries downloaded into the plugin's own folder: the scanner and file watcher cover that folder
+                logLine("SEEN", jar, "jar-write-own-folder", verb + " " + c, false);
+            } else {
+                decide(jar, JAR_WRITE, verb + " " + c);
+                return;
+            }
         }
         if (!verb.equals("delete") && WRITTEN.size() < 50000) {
             WRITTEN.add(key(c)); // anything this server run wrote must not be loaded back as code
         }
+    }
+
+    /**
+     * The plugin's own data folder (plugins/&lt;name&gt;) if this canonical path is inside it, else null. The folder must be a
+     * direct child of plugins/ (so a symlinked folder or a name with separators does not count) and must not be one of
+     * the folders Paper itself acts on (plugins/update installs jars as plugins).
+     */
+    private static Path ownFolderOf(String jar, Path c) {
+        String n = PLUGIN_NAMES.get(jar);
+        Path plugins = pluginsDir;
+        if (n == null || plugins == null || n.isEmpty() || n.contains("/") || n.contains("\\") || n.equals(".")
+                || n.equals("..") || RESERVED_FOLDERS.contains(n.toLowerCase(Locale.ROOT))) {
+            return null;
+        }
+        Path own = canon(plugins.resolve(n));
+        if (!plugins.equals(own.getParent())) {
+            return null;
+        }
+        return c.startsWith(own) && !c.equals(own) ? own : null;
     }
 
     /** Jars (they get loaded) and the scripts that start the server (they get run, with or without the agent). */
