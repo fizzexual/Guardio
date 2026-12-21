@@ -40,10 +40,12 @@ public final class GuardAgent {
 
     public static void premain(String args, Instrumentation inst) {
         run(args);
+        RuntimeGate.install(args, inst); // behaviour gate: see RuntimeGate
     }
 
     public static void agentmain(String args, Instrumentation inst) {
         run(args);
+        RuntimeGate.install(args, inst);
     }
 
     private static void run(String args) {

@@ -12,7 +12,7 @@ CP="$(win "$PAPER/versions/paper-26.3.jar")"
 while IFS= read -r j; do CP="$CP;$(win "$j")"; done < <(find "$PAPER/libraries" -name '*.jar')
 
 rm -rf build out && mkdir -p build/c build/t out
-javac --release 25 -encoding UTF-8 -proc:none -nowarn -cp "$CP" -d build/c src/main/java/com/fizz/pluginguard/*.java
+javac --release 25 -encoding UTF-8 -proc:none -nowarn -cp "$CP" -d build/c src/main/java/com/fizz/pluginguard/*.java src/main/java/com/fizz/pluginguard/rt/*.java
 for f in src/main/resources/*.yml; do
   sed -e "s#\${project.version}#$VER#g" -e "s#^api-version: .*#api-version: '$API'#" "$f" > "build/c/$(basename "$f")"
 done
