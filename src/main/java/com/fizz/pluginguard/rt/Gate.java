@@ -50,6 +50,12 @@ public final class Gate {
     public static final String DROPPED = "dropped-code-load";
     public static final String ATTACH = "attach-agent";
     public static final String LOAD_PLUGIN = "load-plugin";
+    public static final String INFECTED = "infected-load";
+    public static final String UNCHECKED = "unchecked-class";
+    private static final Set<String> CODE_TOOLS =
+            Set.of("javac", "jshell", "javadoc", "jlink", "jpackage", "jmod", "jar");
+    private static final Set<String> CODE_SERVICES = Set.of("javax.tools.JavaCompiler", "javax.tools.Tool",
+            "javax.tools.DocumentationTool", "java.util.spi.ToolProvider", "jdk.jshell.spi.ExecutionControlProvider");
 
     private static final String RED = (char) 27 + "[1;31m";
     private static final String RESET = (char) 27 + "[0m";
@@ -64,10 +70,21 @@ public final class Gate {
     private static volatile Set<String> guardLabels = Set.of("guardio", "pluginguard");
     private static volatile BiConsumer<String, String> blockListener;
     private static volatile String lastLine = "";
+    private static volatile boolean refuseUnchecked = true;
+    private static volatile boolean locked;
+    private static volatile java.util.function.Function<File, String> jarCheck;
+    /** Taken before any plugin runs: a security provider added later cannot fake a file's hash. */
+    private static final java.security.Provider SHA_PROVIDER = shaProvider();
+
+    private record Checked(long size, long mtime, String sha, String reason) {
+    }
+
+    private static final Map<String, Checked> CHECKED = new ConcurrentHashMap<>();
 
     private static final Map<String, Path> JAR_PATHS = new ConcurrentHashMap<>();
     private static final Map<String, String> PLUGIN_NAMES = new ConcurrentHashMap<>();
     private static final Set<String> RESERVED_FOLDERS = Set.of("update", ".paper-remapped");
+    private static final Set<String> SERVER_FOLDERS = Set.of("libraries", "versions", "cache", "guardio");
     private static final Set<String> WRITTEN = ConcurrentHashMap.newKeySet();
     private static final Map<String, Integer> SEEN_COUNT = new ConcurrentHashMap<>();
     private static final Set<String> NOTIFIED = ConcurrentHashMap.newKeySet();
@@ -120,6 +137,8 @@ public final class Gate {
         SEEN_COUNT.clear();
         NOTIFIED.clear();
         WRITTEN.clear();
+        CHECKED.clear();
+        refuseUnchecked = true;
     }
 
     public static Mode mode() {
@@ -140,6 +159,136 @@ public final class Gate {
         JAR_PATHS.put(name, canon(path));
         String n = pluginName == null || pluginName.isBlank() ? name.replaceAll("(?i)\\.jar$", "") : pluginName.trim();
         PLUGIN_NAMES.put(name, n);
+    }
+
+    /** Locks Guardio for the life of this JVM. There is deliberately no way back. */
+    public static void lock() {
+        locked = true;
+    }
+
+    public static boolean locked() {
+        return locked;
+    }
+
+    /** {@code runtime-gate-unchecked}: refuse (default) or allow a plugin class the gate cannot rewrite. */
+    public static void setUnchecked(String value) {
+        refuseUnchecked = value == null || !value.trim().equalsIgnoreCase("allow");
+    }
+
+    /** The signature check for a local jar about to be loaded: returns why it is bad, or null. Set by the agent. */
+    public static void setJarCheck(java.util.function.Function<File, String> check) {
+        jarCheck = check;
+        CHECKED.clear();
+    }
+
+    /** Why this jar must not be loaded, or null. A check that fails counts as a reason. */
+    public static String checkJar(File f) {
+        java.util.function.Function<File, String> check = jarCheck;
+        if (check == null) {
+            return null;
+        }
+        try {
+            long size = f.length();
+            long mtime = f.lastModified();
+            String sha = sha256(f);
+            String key = f.getPath();
+            Checked c = CHECKED.get(key);
+            if (c != null && c.size() == size && c.mtime() == mtime && c.sha().equals(sha)) {
+                return c.reason();
+            }
+            String reason = check.apply(f);
+            CHECKED.put(key, new Checked(size, mtime, sha, reason));
+            return reason;
+        } catch (Throwable t) {
+            return "the signature check failed: " + t;
+        }
+    }
+
+    /**
+     * True if this file, or something inside this folder, was written by this server run, or it sits in a folder that
+     * was (a folder renamed into place). The server folder and its own code folders do not count as such a folder:
+     * one stray write call on them must not turn the server's jars into plugin code.
+     */
+    public static boolean wroteCode(Path p) {
+        if (p == null) {
+            return false;
+        }
+        Path root = serverRoot;
+        for (Path x = p; x != null; x = x.getParent()) {
+            if (x != p && root != null && (x.equals(root) || (root.equals(x.getParent())
+                    && SERVER_FOLDERS.contains(String.valueOf(x.getFileName()).toLowerCase(Locale.ROOT))))) {
+                break;
+            }
+            if (WRITTEN.contains(key(x))) {
+                return true;
+            }
+        }
+        if (Files.isDirectory(p)) {
+            String prefix = key(p) + File.separator;
+            for (String w : WRITTEN) {
+                if (w.startsWith(prefix)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * A plugin class could not be rewritten. Returns true if it must be refused (mode block, the default
+     * runtime-gate-unchecked=refuse, and no runtime-allow for the jar). Called from inside the class transformer.
+     */
+    public static boolean unchecked(String jar, String className, Throwable t) {
+        return refuse(jar, UNCHECKED, className + " could not be checked: " + t, !refuseUnchecked);
+    }
+
+    /** A plugin class comes from a jar the signature check rejects. True if it must be refused. */
+    public static boolean infected(String jar, String className, String reason) {
+        return refuse(jar, INFECTED, className + " is from a rejected jar: " + reason, false);
+    }
+
+    private static boolean refuse(String jar, String category, String target, boolean allowedBySetting) {
+        Mode m = mode;
+        if (m == Mode.OFF) {
+            return false;
+        }
+        Set<String> al = allow.get(jar);
+        if (allowedBySetting || (al != null && al.contains(category))) {
+            logLine("ALLOWED", jar, category, target + " - loads UNCHECKED", false, true);
+            return false;
+        }
+        if (m == Mode.MONITOR) {
+            logLine("SEEN", jar, category, target + " (monitor mode: would be refused, loads UNCHECKED)", false, true);
+            return false;
+        }
+        notifyOnce(jar + "|" + category, jar, logLine("BLOCKED", jar, category, target, true, true));
+        return true;
+    }
+
+    private static void notifyOnce(String key, String jar, String line) {
+        BiConsumer<String, String> l = blockListener;
+        if (l != null && NOTIFIED.add(key)) {
+            background("Guardio-Gate-Notify", () -> {
+                try {
+                    l.accept(jar, line);
+                } catch (Throwable ignored) {
+                    // alerting is best effort
+                }
+            });
+        }
+    }
+
+    /**
+     * Prints from another thread. Used for anything logged during a class transform: a plugin can replace System.out,
+     * and classes loaded on the transforming thread are not transformed.
+     */
+    public static void sayLater(String line) {
+        background("Guardio-Gate-Log", () -> System.out.println(line));
+    }
+
+    private static void background(String name, Runnable task) {
+        // no inherited thread locals: their childValue() would run plugin code on the thread that is transforming
+        Thread.ofPlatform().name(name).daemon(true).inheritInheritableThreadLocals(false).start(task);
     }
 
     /** The last line the gate logged (for tests). */
@@ -202,6 +351,56 @@ public final class Gate {
                 case "mh-getctor" -> member(a, "<init>", jar, true);
                 case "unreflect" -> unreflect(a, jar);
                 case "guardclass" -> guardClass(a, jar);
+                case "compiler" -> decide(jar, DEFINE, "compile code at run time: " + describe(a));
+                case "tool" -> {
+                    if (a instanceof String s && CODE_TOOLS.contains(s)) {
+                        decide(jar, DEFINE, "JDK tool " + s);
+                    }
+                }
+                case "service" -> service(a, jar);
+                case "mbean" -> {
+                    if (String.valueOf(a).contains("DiagnosticCommand") && String.valueOf(b).startsWith("jvmtiAgentLoad")) {
+                        decide(jar, ATTACH, "load a Java agent through " + a);
+                    }
+                }
+                case "addurl" -> {
+                    if (b instanceof ClassLoader && a instanceof URL u) {
+                        netClassLoader(new URL[]{u}, jar);
+                    }
+                }
+                case "sysprop" -> {
+                    if (isGuardioKey(a)) {
+                        decide(jar, GUARDIO_CMD, "change system property " + a);
+                    }
+                }
+                case "sysprops" -> decide(jar, GUARDIO_CMD, "replace all system properties");
+                case "props" -> {
+                    if (a == System.getProperties() && isGuardioKey(b)) {
+                        decide(jar, GUARDIO_CMD, "change system property " + b);
+                    }
+                }
+                case "props-clear" -> {
+                    if (a == System.getProperties()) {
+                        decide(jar, GUARDIO_CMD, "clear all system properties");
+                    }
+                }
+                case "props-all" -> {
+                    if (a == System.getProperties() && b instanceof Map<?, ?> map
+                            && map.keySet().stream().anyMatch(Gate::isGuardioKey)) {
+                        decide(jar, GUARDIO_CMD, "change Guardio's system properties");
+                    }
+                }
+                case "stop" -> {
+                    if (isGuardio(a, 0)) {
+                        decide(jar, GUARDIO_CMD, "stop Guardio's tasks, listeners or services");
+                    }
+                }
+                case "stop-all" -> decide(jar, GUARDIO_CMD, "stop every plugin's listeners, Guardio's included: " + a);
+                case "stop-task" -> {
+                    if (b instanceof Integer id && isGuardio(taskOwner(a, id), 0)) {
+                        decide(jar, GUARDIO_CMD, "cancel Guardio task " + id);
+                    }
+                }
                 case "chat" -> {
                     if (a instanceof String s && s.startsWith("/")) {
                         command(a, jar);
@@ -217,32 +416,12 @@ public final class Gate {
         }
     }
 
-    /** The transformer could not rewrite a class of this plugin: it runs ungated. Logged, and sent to the notifier once. */
-    public static void ungated(String jar, String className, Throwable t) {
-        logLine("SEEN", jar, "transform-failed", className + " runs UNGATED: " + t, true);
-        BiConsumer<String, String> l = blockListener;
-        if (l != null && NOTIFIED.add(jar + "|ungated")) {
-            String line = PREFIX + "SEEN " + jar + " transform-failed " + className + " runs UNGATED: " + t;
-            Thread th = new Thread(() -> {
-                try {
-                    l.accept(jar, line);
-                } catch (Throwable ignored) {
-                    // best effort
-                }
-            }, "Guardio-Gate-Notify");
-            th.setDaemon(true);
-            th.start();
-        }
-    }
-
     public static void checkInvoke(Method m, Object recv, Object[] args, String jar) {
         try {
             if (mode == Mode.OFF || m == null) {
                 return;
             }
-            Class<?> dc = m.getDeclaringClass();
-            String owner = dc.getName().replace('.', '/');
-            GateRules.Rule r = GateRules.find(owner, m.getName(), descriptor(m));
+            GateRules.Rule r = ruleFor(m.getDeclaringClass(), m.getName(), descriptor(m), new HashSet<>());
             if (r == null) {
                 return;
             }
@@ -283,6 +462,23 @@ public final class Gate {
         }
     }
 
+    private static GateRules.Rule ruleFor(Class<?> c, String name, String desc, Set<Class<?>> done) {
+        if (c == null || !done.add(c)) {
+            return null;
+        }
+        GateRules.Rule r = GateRules.find(c.getName().replace('.', '/'), name, desc);
+        if (r != null) {
+            return r;
+        }
+        r = ruleFor(c.getSuperclass(), name, desc, done);
+        for (Class<?> i : c.getInterfaces()) {
+            if (r == null) {
+                r = ruleFor(i, name, desc, done);
+            }
+        }
+        return r;
+    }
+
     private static void operands(GateRules.Rule r, Class<?>[] types, Object recv, Object[] args, String jar) {
         List<String> descs = new ArrayList<>(types.length);
         for (Class<?> t : types) {
@@ -290,7 +486,7 @@ public final class Gate {
         }
         Object a = pick(GateRules.resolve(r.selA(), descs), recv, args);
         Object b = pick(GateRules.resolve(r.selB(), descs), recv, args);
-        if (r.kind().equals("guardio-api")) {
+        if (r.kind().equals("guardio-api") || r.kind().equals("compiler") || r.kind().equals("stop-all")) {
             a = "reflective call";
         }
         if (GateRules.needsPath(r.kind()) && a == null) {
@@ -319,6 +515,53 @@ public final class Gate {
 
     // ---- judgements -------------------------------------------------------
 
+    private static boolean isGuardioKey(Object key) {
+        return key instanceof String s && s.startsWith("guardio.");
+    }
+
+    private static void service(Object type, String jar) {
+        if (!(type instanceof Class<?> c)) {
+            return;
+        }
+        if (c.getName().equals("com.sun.tools.attach.spi.AttachProvider")) {
+            decide(jar, ATTACH, "ServiceLoader " + c.getName());
+        } else if (CODE_SERVICES.contains(c.getName())) {
+            decide(jar, DEFINE, "ServiceLoader " + c.getName());
+        }
+    }
+
+    /** Whether this plugin, listener, registered listener or task is Guardio's. */
+    private static boolean isGuardio(Object o, int depth) {
+        if (o == null || depth > 2) {
+            return false;
+        }
+        if (o.getClass().getName().startsWith("com.fizz.pluginguard.")) {
+            return true;
+        }
+        if (call(o, "getName") instanceof String n
+                && (n.equalsIgnoreCase("guardio") || n.equalsIgnoreCase("pluginguard"))) {
+            return true;
+        }
+        for (String getter : new String[]{"getOwner", "getOwningPlugin", "getPlugin", "getListener"}) {
+            Object next = call(o, getter);
+            if (next != o && isGuardio(next, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Object taskOwner(Object scheduler, int id) {
+        if (call(scheduler, "getPendingTasks") instanceof Iterable<?> tasks) {
+            for (Object t : tasks) {
+                if (call(t, "getTaskId") instanceof Integer i && i == id) {
+                    return call(t, "getOwner");
+                }
+            }
+        }
+        return null;
+    }
+
     private static void methodRef(String kind, String jar) {
         switch (kind) {
             case "exec", "exec-pb" -> decide(jar, EXEC, "method reference");
@@ -326,6 +569,7 @@ public final class Gate {
             case "native" -> decide(jar, NATIVE, "method reference");
             case "netcl" -> decide(jar, NET_CL, "method reference");
             case "attach" -> decide(jar, ATTACH, "method reference");
+            case "compiler" -> decide(jar, DEFINE, "compile code at run time: method reference");
             default -> { /* no operand-free verdict */ }
         }
     }
@@ -343,8 +587,19 @@ public final class Gate {
         }
         for (URL u : urls) {
             Path p = urlPath(u);
-            if (p != null && WRITTEN.contains(key(canon(p)))) {
-                if (ownFolderOf(jar, canon(p)) != null) {
+            if (p == null) {
+                continue;
+            }
+            Path c = canon(p);
+            if (Files.isRegularFile(c)) {
+                String bad = checkJar(c.toFile());
+                if (bad != null) {
+                    decide(jar, INFECTED, c + ": " + bad);
+                    return;
+                }
+            }
+            if (wroteCode(c)) {
+                if (ownFolderOf(jar, c) != null || isOwnFolder(jar, c)) {
                     info(jar, "dropped-code-load-own-folder", p.toString());
                     continue;
                 }
@@ -471,6 +726,10 @@ public final class Gate {
         return c.startsWith(own) && !c.equals(own) ? own : null;
     }
 
+    private static boolean isOwnFolder(String jar, Path c) {
+        return c.equals(ownFolderOf(jar, c.resolve("x")));
+    }
+
     /** Jars (they get loaded) and the scripts that start the server (they get run, with or without the agent). */
     private static boolean isExecutableName(String lower) {
         for (String ext : EXEC_EXT) {
@@ -560,6 +819,10 @@ public final class Gate {
             decide(jar, GUARDIO_CMD, "Class.forName " + n);
             return;
         }
+        if (GateRules.isCompilerClass(n.replace('.', '/'))) {
+            decide(jar, DEFINE, "compile code at run time: Class.forName " + n);
+            return;
+        }
         switch (n) {
             case "java.lang.ProcessImpl", "java.lang.ProcessHandleImpl" -> decide(jar, EXEC, "Class.forName " + n);
             case "java.lang.Runtime", "java.lang.ProcessBuilder", "java.net.URLClassLoader", "sun.misc.Unsafe",
@@ -586,7 +849,7 @@ public final class Gate {
         }
         switch (r.kind()) {
             case "exec", "exec-pb" -> decide(jar, EXEC, "reflective " + c.getName() + "." + n);
-            case "define" -> decide(jar, DEFINE, "reflective " + c.getName() + "." + n);
+            case "define", "compiler" -> decide(jar, DEFINE, "reflective " + c.getName() + "." + n);
             case "native" -> decide(jar, NATIVE, "reflective " + c.getName() + "." + n);
             case "attach" -> decide(jar, ATTACH, "reflective " + c.getName() + "." + n);
             case "loadplugin" -> decide(jar, LOAD_PLUGIN, "reflective " + c.getName() + "." + n);
@@ -598,7 +861,10 @@ public final class Gate {
                     switch (r.kind()) {
                         case "write", "write-opts", "move", "delete", "raf", "zipfs" -> decide(jar, JAR_WRITE, what);
                         case "cmd", "cmdlabel", "cmdobj", "chat", "disable" -> decide(jar, GUARDIO_CMD, what);
-                        case "netcl" -> decide(jar, NET_CL, what);
+                        case "netcl", "addurl" -> decide(jar, NET_CL, what);
+                        case "tool", "service" -> decide(jar, DEFINE, what);
+                        case "mbean" -> decide(jar, ATTACH, what);
+                        case "sysprop", "sysprops", "stop", "stop-all", "stop-task" -> decide(jar, GUARDIO_CMD, what);
                         default -> { /* nothing sensitive */ }
                     }
                 }
@@ -636,19 +902,7 @@ public final class Gate {
             logLine("SEEN", jar, category, target + " (monitor mode: would be blocked)", false);
             return;
         }
-        String line = logLine("BLOCKED", jar, category, target, true);
-        BiConsumer<String, String> l = blockListener;
-        if (l != null && NOTIFIED.add(jar)) {
-            Thread t = new Thread(() -> {
-                try {
-                    l.accept(jar, line);
-                } catch (Throwable ignored) {
-                    // alerting is best effort
-                }
-            }, "Guardio-Gate-Notify");
-            t.setDaemon(true);
-            t.start();
-        }
+        notifyOnce(jar, jar, logLine("BLOCKED", jar, category, target, true));
         throw new SecurityException("Guardio runtime gate blocked " + category + " by " + jar + ": " + trim(target));
     }
 
@@ -660,6 +914,10 @@ public final class Gate {
     }
 
     private static String logLine(String verdict, String jar, String action, String target, boolean red) {
+        return logLine(verdict, jar, action, target, red, false);
+    }
+
+    private static String logLine(String verdict, String jar, String action, String target, boolean red, boolean later) {
         String line = PREFIX + verdict + " " + jar + " " + action + " " + trim(target);
         lastLine = line;
         String key = verdict + "|" + jar + "|" + action + "|" + target;
@@ -669,7 +927,12 @@ public final class Gate {
         }
         boolean quiet = verdict.equals("SEEN") || verdict.equals("ALLOWED") ? n > 1 : (n > 5 && n % 100 != 0);
         if (!quiet) {
-            System.out.println(red ? RED + line + RESET : line);
+            String shown = red ? RED + line + RESET : line;
+            if (later) {
+                sayLater(shown);
+            } else {
+                System.out.println(shown);
+            }
             append(line);
         }
         return line;
@@ -702,10 +965,31 @@ public final class Gate {
             return null;
         }
         try {
-            return o.getClass().getMethod(method).invoke(o);
+            Method m = o.getClass().getMethod(method);
+            m.trySetAccessible();
+            return m.invoke(o);
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    private static java.security.Provider shaProvider() {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256").getProvider();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String sha256(File f) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256", SHA_PROVIDER);
+        try (java.io.InputStream in = Files.newInputStream(f.toPath())) {
+            byte[] buf = new byte[65536];
+            for (int n; (n = in.read(buf)) > 0; ) {
+                md.update(buf, 0, n);
+            }
+        }
+        return java.util.HexFormat.of().formatHex(md.digest());
     }
 
     private static String describe(Object o) {

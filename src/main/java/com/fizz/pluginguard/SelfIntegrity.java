@@ -39,13 +39,29 @@ final class SelfIntegrity {
 
     /** True once a layer decided Guardio's own jar can no longer be trusted. Readable from any layer. */
     static boolean lockedDown() {
-        return locked || Boolean.getBoolean(LOCK_PROPERTY);
+        // the gate's latch cannot be unset; the property can, so it only carries the lock to where the latch is not
+        return locked || Boolean.getBoolean(LOCK_PROPERTY) || latched();
+    }
+
+    private static boolean latched() {
+        try {
+            return com.fizz.pluginguard.rt.Gate.locked();
+        } catch (LinkageError olderAgent) {
+            return false; // an agent jar from before the latch is on the bootstrap path
+        }
     }
 
     /** Enters locked mode for this JVM (and, through the system property, for the launcher's child JVM + plugin). */
     static void lockDown(String reason) {
         locked = true;
         System.setProperty(LOCK_PROPERTY, "true");
+        try {
+            if (com.fizz.pluginguard.rt.Gate.class.getClassLoader() == null) {
+                com.fizz.pluginguard.rt.Gate.lock(); // the JVM-wide gate is installed: latch it for good
+            }
+        } catch (LinkageError olderAgent) {
+            // no latch to set; the property above still carries the lock
+        }
         StateLog.red("LOCKED DOWN: " + reason + " - no new jar is trusted or mapped, no auto-heal, until the Guardio "
                 + "jar is verified. If you updated Guardio yourself, run: java -jar guardio.jar --accept-self");
     }

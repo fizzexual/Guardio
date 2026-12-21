@@ -43,6 +43,8 @@ public final class GateRules {
     private static final String FILE_OR_STRING = "Ljava/io/File;|Ljava/lang/String;";
     private static final String CS = "Lorg/bukkit/command/CommandSender;";
     private static final String STR = "Ljava/lang/String;";
+    private static final String CLS = "Ljava/lang/Class;";
+    private static final String PLUGIN = "Lorg/bukkit/plugin/Plugin;";
 
     static {
         // OS commands
@@ -103,6 +105,47 @@ public final class GateRules {
         r("*", "disablePlugin", "(Lorg/bukkit/plugin/Plugin;Z)V", "disable", "p0", "");
         r("*", "loadPlugin", "(Ljava/io/File;)Lorg/bukkit/plugin/Plugin;", "loadplugin", "p0", "");
         r("*", "loadPlugins", "(Ljava/io/File;)[Lorg/bukkit/plugin/Plugin;", "loadplugin", "p0", "");
+        // code compiled while the server runs: the result never passes through the gate's rewriting
+        r("jdk/jshell/JShell", "create", null, "compiler", "", "");
+        r("jdk/jshell/JShell", "builder", null, "compiler", "", "");
+        for (String n : List.of("getSystemJavaCompiler", "getSystemToolClassLoader", "getSystemDocumentationTool")) {
+            r("javax/tools/ToolProvider", n, null, "compiler", "", "");
+        }
+        r("java/util/spi/ToolProvider", "findFirst", null, "tool", "p0", "");
+        r("java/util/ServiceLoader", "load", null, "service", "t:" + CLS, "");
+        r("java/util/ServiceLoader", "loadInstalled", null, "service", "t:" + CLS, "");
+        // the JVM's own diagnostic bean can load a Java agent into the running server
+        r("*", "invoke", "(Ljavax/management/ObjectName;Ljava/lang/String;[Ljava/lang/Object;[Ljava/lang/String;)"
+                + "Ljava/lang/Object;", "mbean", "p0", "p1");
+        // more jars on a class loader that already exists
+        r("*", "addURL", "(Ljava/net/URL;)V", "addurl", "p0", "recv");
+        // Guardio's system properties
+        r("java/lang/System", "setProperty", null, "sysprop", "p0", "");
+        r("java/lang/System", "clearProperty", null, "sysprop", "p0", "");
+        r("java/lang/System", "setProperties", null, "sysprops", "", "");
+        for (String owner : List.of("java/util/Properties", "java/util/Hashtable", "java/util/Map", "java/util/Dictionary")) {
+            for (String n : List.of("put", "setProperty", "remove", "putIfAbsent", "replace", "merge", "compute",
+                    "computeIfAbsent", "computeIfPresent")) {
+                r(owner, n, null, "props", "recv", "p0");
+            }
+            r(owner, "putAll", null, "props-all", "recv", "p0");
+            r(owner, "clear", "()V", "props-clear", "recv", "");
+        }
+        // stopping Guardio's tasks, listeners and services (the gate looks at whose they are)
+        r("*", "cancelTasks", "(" + PLUGIN + ")V", "stop", "p0", "");
+        r("*", "cancelTask", "(I)V", "stop-task", "recv", "p0");
+        r("org/bukkit/scheduler/BukkitTask", "cancel", "()V", "stop", "recv", "");
+        r("io/papermc/paper/threadedregions/scheduler/ScheduledTask", "cancel", null, "stop", "recv", "");
+        r("*", "unregisterAll", "(" + PLUGIN + ")V", "stop", "p0", "");
+        r("org/bukkit/event/HandlerList", "unregisterAll", "(Lorg/bukkit/event/Listener;)V", "stop", "p0", "");
+        r("org/bukkit/event/HandlerList", "unregisterAll", "()V", "stop-all", "", "");
+        r("org/bukkit/event/HandlerList", "unregister", null, "stop", "p0", "");
+        r("org/bukkit/plugin/ServicesManager", "unregister", "(Ljava/lang/Object;)V", "stop", "p0", "");
+        r("org/bukkit/plugin/ServicesManager", "unregister", "(" + CLS + "Ljava/lang/Object;)V", "stop", "p1", "");
+        for (String owner : List.of("org/bukkit/plugin/PluginManager", "org/bukkit/plugin/SimplePluginManager")) {
+            r(owner, "disablePlugins", "()V", "stop-all", "", "");
+            r(owner, "clearPlugins", "()V", "stop-all", "", "");
+        }
         // reflection
         r("java/lang/Class", "forName", null, "forname", "t:" + STR, "");
         r("*", "loadClass", "(" + STR + ")Ljava/lang/Class;", "forname", "p0", "");
@@ -138,6 +181,20 @@ public final class GateRules {
 
     private static final Rule GUARDIO_API = new Rule("com/fizz/pluginguard/", "*", null, "guardio-api", "", "");
 
+    /** Every call into these is compiling (or running a compiler's shell) at run time. */
+    private static final List<String> COMPILER_PACKAGES =
+            List.of("com/sun/tools/javac/", "jdk/jshell/tool/", "jdk/internal/jshell/", "jdk/javadoc/");
+    private static final Rule COMPILER = new Rule("*", "*", null, "compiler", "", "");
+
+    public static boolean isCompilerClass(String internalName) {
+        for (String p : COMPILER_PACKAGES) {
+            if (internalName.startsWith(p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static List<Rule> byName(String name) {
         return BY_NAME.get(name);
     }
@@ -146,6 +203,9 @@ public final class GateRules {
     public static Rule find(String owner, String name, String desc) {
         if (owner.startsWith("com/fizz/pluginguard/")) {
             return GUARDIO_API; // a plugin has no business calling Guardio's own classes
+        }
+        if (isCompilerClass(owner)) {
+            return COMPILER;
         }
         List<Rule> l = BY_NAME.get(name);
         if (l == null) {

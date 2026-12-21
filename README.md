@@ -247,21 +247,27 @@ the readable builds; the ProGuard release profile is Maven-only. Fixes made whil
 ## Runtime behaviour gate (Paper 26.3 build)
 
 Signatures only catch malware someone has already seen. The gate watches what plugin code **does**. The pre-load
-agent registers a class transformer that rewrites every class loaded from a jar under `plugins/` (including
-`plugins/.paper-remapped/`; Guardio's own jar, matched by SHA-256, is left alone). Before each of these calls the
-rewritten code asks the gate, which allows it, logs it, or throws `SecurityException`:
+agent registers a class transformer that rewrites every class that comes from under `plugins/` (a jar of any name,
+or a folder), from a file this server run wrote, or from an unknown class loader outside the server's own folders.
+The JDK, the server, `libraries/` and Guardio's own jar (matched by SHA-256) are left alone. Before each of these
+calls the rewritten code asks the gate, which allows it, logs it, or throws `SecurityException`:
 
 | action (`runtime-allow` token) | calls watched | default |
 |---|---|---|
 | `exec` | `Runtime.exec`, `ProcessBuilder.start/startPipeline`, `Runtime::exec` style method references | block |
 | `network-classloader` | `new URLClassLoader` / `URLClassLoader.newInstance` with a non-local URL (http, https, UNC share) | block |
-| `define-class` | `ClassLoader.defineClass`, `Lookup.defineClass/defineHiddenClass` | block |
+| `define-class` | `ClassLoader.defineClass`, `Lookup.defineClass/defineHiddenClass`; compiling at run time: `JShell`, `ToolProvider.getSystemJavaCompiler/getSystemToolClassLoader`, `com.sun.tools.javac.*`, `findFirst("javac"/"jshell"/...)`, `ServiceLoader` of those types | block |
 | `native-load` | `System.load/loadLibrary`, `Runtime.load/loadLibrary`, foreign-function `Linker.nativeLinker`, `SymbolLookup.libraryLookup` | block |
 | `dropped-code-load` | loading (URLClassLoader on a file URL, `System.load`) a file that plugin code wrote earlier in this server run | block |
 | `jar-write` | writing, moving over, copying over, deleting a `*.jar`, `.bat/.cmd/.sh/.ps1/.vbs/.exe` anywhere under the server folder; opening another plugin's jar as a zip file system | block |
 | `guardio-write` | any write or delete under `guardio/` | block |
-| `guardio-command` | dispatching/chatting/executing `guardio`, `pluginguard` or their plugin.yml aliases; disabling Guardio; calling or reflecting on `com.fizz.pluginguard.*` | block |
-| `attach-agent`, `load-plugin` | `VirtualMachine.attach`; `PluginManager.loadPlugin(s)` | block |
+| `guardio-command` | dispatching/chatting/executing `guardio`, `pluginguard` or their plugin.yml aliases; disabling Guardio; calling or reflecting on `com.fizz.pluginguard.*`; cancelling Guardio's tasks, unregistering its listeners or services, `HandlerList.unregisterAll()`, `disablePlugins/clearPlugins`; changing a `guardio.*` system property or replacing/clearing the system properties | block |
+| `attach-agent`, `load-plugin` | `VirtualMachine.attach`, loading an agent through the `DiagnosticCommand` bean; `PluginManager.loadPlugin(s)` | block |
+| `infected-load` | a URLClassLoader (`new`, `newInstance`, `addURL`) on a local jar that fails the signature scan or the rule-pack hash check, or a class defined from such a jar | block |
+| `unchecked-class` | a plugin class the gate could not rewrite (see `runtime-gate-unchecked`) | refuse |
+
+Method references (`Bukkit::dispatchCommand`, `Files::delete`, `scheduler::cancelTasks`) are checked too. Cancelling
+a plugin's own tasks and unregistering its own listeners works as before.
 
 **Defaults for a plugin's own data folder** (the folder is `plugins/<name>`, where `<name>` is the `name:` in the jar's
 `plugin.yml` / `paper-plugin.yml`, or the jar file name without `.jar` if there is none). Library downloaders (LuckPerms,
@@ -293,24 +299,34 @@ handle to a write/command call is blocked when it is created because its argumen
 ```
 runtime-gate=block            # block (default) | monitor (log only) | off
 runtime-allow=MyBackup.jar:exec;Updater.jar:network-classloader,jar-write
+runtime-gate-unchecked=refuse # refuse (default) | allow: a plugin class the gate cannot rewrite
 ```
 Every decision prints `[Guardio-Gate] BLOCKED|ALLOWED|SEEN <plugin jar> <action> <target>` and is appended to
 `guardio/runtime-gate.log`; the first block per plugin is also sent to the Discord webhook. Names are the jar file
-names exactly as the log shows them. Plugins that legitimately do these things (a library downloader, a backup
+names exactly as the log shows them (code that is not a jar directly under `plugins/` is named by its path, so it
+cannot borrow another jar's allowance). Plugins that legitimately do these things (a library downloader, a backup
 plugin that runs `tar`, a plugin that extracts a native library and loads it) need an entry in `runtime-allow`.
 
 How it is wired: the gate runtime (`com.fizz.pluginguard.rt`) is copied to `guardio/gate-rt.jar` at start-up and
 appended to the bootstrap class path, because Paper's plugin class loaders cannot see classes that only sit on
 the agent's class path. The JVM then prints "Sharing is only supported for boot loader classes" (application class
 data sharing is off). The transformer needs `java.lang.classfile` (JDK 24+), so this is part of the Paper 26.3
-build (`build-26.3.sh`) only; the Maven 1.21 build does not include it. If a class cannot be rewritten the gate logs
-`transform-failed ... UNGATED`, notifies, and leaves that class as it was.
+build (`build-26.3.sh`) only; the Maven 1.21 build does not include it.
 
-**What it does not stop.** Code that is not in a plugin jar (the server, Paper's `libraries:` downloads, classes a
-plugin defines at run time after you allowed `define-class`); JNI/native code that is already loaded; `sun.misc.Unsafe`
-(shaded libraries use it, so it is not blocked), which can reach the gate's own memory; `MethodHandle` calls to
-JDK methods not listed above; plain sockets (a reverse shell without `exec`, data exfiltration); a plugin that only
-reads other plugins' memory or data; a malicious file dropped in an earlier run and loaded now; a transform
-failure (class stays ungated, but is reported); and anyone who can edit the start command or the files outside the
-JVM. The gate narrows what a new, unknown plugin can do, it does not make a trusted-but-compromised plugin safe.
+**A class that cannot be rewritten does not run.** The gate replaces it with a class of the same name that throws
+`Guardio could not check this class` when it is initialised, logs `BLOCKED <jar> unchecked-class` and notifies.
+`runtime-gate-unchecked=allow`, `runtime-allow=<jar>:unchecked-class` or monitor mode load it unchecked instead.
+Types that cannot be found (a missing optional dependency) do not make a rewrite fail.
+
+**The lock is one-way.** Once Guardio has locked itself down, the lock is latched in the gate's bootstrap class for
+the life of the JVM; the `guardio.locked` system property only carries it into the launcher's child process.
+
+**What it does not stop.** Code of the server itself and of `libraries/` (including what a plugin asks Paper to
+download there with `libraries:`); classes a plugin defines at run time after you allowed `define-class`; JNI/native
+code that is already loaded; `sun.misc.Unsafe` (shaded libraries use it, so it is not blocked), which can reach the
+gate's own memory; reflection into server internals (for example clearing a listener list through its private fields,
+or `setEnabled(false)` on Guardio through reflection); script engines and interpreters a plugin ships itself; plain
+sockets (a reverse shell without `exec`, data exfiltration); a plugin that only reads other plugins' memory or data;
+malware no signature knows yet, loaded as a jar (its calls are still gated); and anyone who can edit the start command
+or the files outside the JVM. The gate narrows what a new, unknown plugin can do, it does not make a trusted-but-compromised plugin safe.
 
