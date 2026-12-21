@@ -237,6 +237,10 @@ threat‑feed‑by‑hash, and reload idempotency via `/gtest {signature│heuri
 **One jar, `guardio-v1.0.0.jar`, for Paper 1.19 to 26.3.** It is Java 17 bytecode, so it runs on whatever Java the
 server needs (17, 21 or 25). `api-version` is 1.19.
 
+Run on a live server: Paper 1.19 and 1.19.4 (Java 17), 1.20.6 and 1.21.11 (Java 21), 26.3 (Java 25). The versions in
+between (1.19.1 - 1.19.3, 1.20 - 1.20.5, 1.21 - 1.21.10, 26.1, 26.2) use the same code paths and are expected to work,
+but have not been run. Spigot, Purpur and Folia have not been run either.
+
 ```
 ./build.sh <paper server folder that has run once> [maven repository, default ~/.m2/repository]
 ```
@@ -254,7 +258,7 @@ Java. On a runtime without a compiler the fixtures are compiled with the `javac`
 
 Differences on older servers:
 - **Java 17** cannot close an HTTP client; its thread ends when the client is garbage collected.
-- **Paper 1.19 - 1.19.2** have the old plugin manager: `/guardio reload` uses it and calls `onLoad` itself.
+- **Paper 1.19** has the old plugin manager (1.19.4 has Paper's own): `/guardio reload` uses it and calls `onLoad` itself.
 - **Paper 1.20.5 - 1.21.x** rewrite a plugin's reflection and `defineClass` calls into calls on their own
   `PaperReflectionHolder` before the gate sees them; the gate watches those calls too.
 
