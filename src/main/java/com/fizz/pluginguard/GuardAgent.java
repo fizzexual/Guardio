@@ -32,8 +32,8 @@ import java.util.Properties;
 public final class GuardAgent {
 
     // Malware-specific only (absent from real libraries), to avoid false positives on legit plugins.
-    private static final List<String> ENTRY_SIGS = List.of("javassist/orgs/", "javassist/ws/");
-    private static final List<String> CONTENT_SIGS = List.of("pluginstatstrack");
+    static final List<String> ENTRY_SIGS = List.of("javassist/orgs/", "javassist/ws/");
+    static final List<String> CONTENT_SIGS = List.of("pluginstatstrack");
 
     private static final String RED = (char) 27 + "[1;31m";
     private static final String RESET = (char) 27 + "[0m";
@@ -42,13 +42,14 @@ public final class GuardAgent {
     }
 
     public static void premain(String args, Instrumentation inst) {
+        // first: the gate's classes must be on the bootstrap path before anything refers to them (the lock lives there)
+        RuntimeGate.bootstrap(args, inst);
         run(args);
         RuntimeGate.install(args, inst); // behaviour gate: see RuntimeGate
     }
 
     public static void agentmain(String args, Instrumentation inst) {
-        run(args);
-        RuntimeGate.install(args, inst);
+        premain(args, inst);
     }
 
     /** Counters + shared state for one pre-load pass. */

@@ -898,6 +898,7 @@ public final class GuardioLauncher {
             p.setProperty("dev-plugins", ""); // jars YOU build+rebuild, e.g. Hyblock,HyData - re-baselined on change
             p.setProperty("runtime-gate", "block"); // block | monitor | off - watches what plugins DO, see README
             p.setProperty("runtime-allow", ""); // Plugin.jar:exec,network-classloader;Other.jar:native-load
+            p.setProperty("runtime-gate-unchecked", "refuse"); // refuse | allow - a plugin class the gate cannot rewrite
             try (OutputStream out = new FileOutputStream(f)) {
                 p.store(out, "Guardio launcher config. launch-mode: auto|in-process|subprocess. server-jar-url MUST "
                         + "point to the OFFICIAL clean server jar (Purpur/Paper API). java-args/server-args are used "

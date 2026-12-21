@@ -209,7 +209,7 @@ public final class GateTest {
         Path victim = plugins.resolve("Victim.jar");
         Files.write(victim, new byte[]{'P', 'K', 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
         Path remapped = jar(pluginDir, plugins.resolve(".paper-remapped").resolve("Remap.jar"));
-        Path outside = jar(pluginDir, work.resolve("elsewhere").resolve("Outside.jar"));
+        Path outside = jar(pluginDir, server.resolve("libraries").resolve("Outside.jar")); // server code, not a plugin
         Path selfCopy = jar(pluginDir, plugins.resolve("guardio-copy.jar"));
         Path named = jar(pluginDir, plugins.resolve("Named.jar"), "plugin.yml", "name: Custom # the data folder is plugins/Custom\nmain: fx.Actions\n");
         Path paperStyle = jar(pluginDir, plugins.resolve("PaperStyle.jar"), "paper-plugin.yml", "name: 'PaperOne'\nmain: fx.Actions\n");
@@ -227,12 +227,12 @@ public final class GateTest {
         Loaded rm = load(tf, api, remapped, "Remap.jar");
         check(rm.rewritten.contains("fx/Actions"), "class from plugins/.paper-remapped/ is rewritten");
         Loaded out = load(tf, api, outside, "Outside.jar");
-        check(out.rewritten.isEmpty(), "class from a jar OUTSIDE plugins/ is not rewritten");
+        check(out.rewritten.isEmpty(), "class from a jar under libraries/ (outside plugins/) is not rewritten");
         Loaded sc = load(tf, api, selfCopy, "guardio-copy.jar");
         check(sc.rewritten.isEmpty(), "Guardio's own jar (same sha256) under plugins/ is not rewritten");
         check(tf.transform(api, "x/Y", null, null, new byte[]{1, 2, 3}) == null, "no ProtectionDomain: not rewritten");
-        check(tf.transform(api, "x/Y", null, pd(evil), new byte[]{1, 2, 3}) == null,
-                "garbage bytes from a plugin jar: no crash, class left alone");
+        check(tf.transform(api, "x/Y", null, pd(evil), new byte[]{1, 2, 3}) != null,
+                "garbage bytes from a plugin jar: no crash, replaced by a refusing class");
         Class<?> outsideActions = out.loader.loadClass("fx.Actions");
         // outside the gate everything just works (control group)
         Object p = outsideActions.getMethod("execRuntime").invoke(null);
@@ -480,20 +480,6 @@ public final class GateTest {
             Class<?> oc = (Class<?>) def.invoke(ol);
             expectBlocked(() -> oc.getMethod("go").invoke(null), "exec", "exec from a version-49 class");
         }
-        List<String> ungated = new ArrayList<>();
-        Gate.setBlockListener((j, line) -> {
-            synchronized (ungated) {
-                ungated.add(j + " | " + line);
-            }
-        });
-        tf.transform(api, "x/Z", null, pd(evil), new byte[]{1, 2, 3, 4});
-        Thread.sleep(300);
-        synchronized (ungated) {
-            check(ungated.size() == 1 && ungated.get(0).contains("UNGATED"), "a class that cannot be rewritten is reported as UNGATED to the notifier: " + ungated);
-        }
-        check(Gate.lastLine().contains("transform-failed x/Z"), "...and logged: " + Gate.lastLine());
-        Gate.setBlockListener(null);
-
         // --- log file and listener
         String log = Files.readString(server.resolve("guardio").resolve("runtime-gate.log"));
         check(log.contains("BLOCKED Evil.jar exec") && log.contains("BLOCKED Evil.jar jar-write")
