@@ -143,13 +143,30 @@ final class Reloader {
         kf.setAccessible(true);
         @SuppressWarnings("unchecked")
         Map<String, Command> known = (Map<String, Command>) kf.get(map);
-        Iterator<Map.Entry<String, Command>> it = known.entrySet().iterator();
-        while (it.hasNext()) {
-            Command cmd = it.next().getValue();
-            if (cmd instanceof PluginCommand pc && pc.getPlugin() == plugin) {
-                cmd.unregister(map);
-                it.remove();
+        // Collect first, then remove by key: on Paper 26.x knownCommands is a Brigadier-backed view whose
+        // iterator remove() does not drop the label, so the plain "/cmd" stayed bound to the old instance.
+        List<String> labels = new ArrayList<>();
+        for (Map.Entry<String, Command> e : known.entrySet()) {
+            if (e.getValue() instanceof PluginCommand pc && pc.getPlugin() == plugin) {
+                labels.add(e.getKey());
             }
+        }
+        for (String label : labels) {
+            Command cmd = known.remove(label);
+            if (cmd != null) {
+                cmd.unregister(map);
+            }
+        }
+    }
+
+    /** Rebuilds the server's Brigadier tree and resends it to players (CraftServer#syncCommands, Paper/Spigot). */
+    private static boolean syncCommands() {
+        try {
+            Method m = Bukkit.getServer().getClass().getMethod("syncCommands");
+            m.invoke(Bukkit.getServer());
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
     }
 
@@ -193,9 +210,13 @@ final class Reloader {
                 n++;
             }
             if (n > 0) {
-                out.add("re-registered " + n + " command(s) — note: on Paper 1.21+ a command may stay bound to "
-                        + "the old version in Brigadier until a full restart; use '/" + plugin.getName().toLowerCase(Locale.ROOT)
-                        + ":<cmd>' meanwhile, or restart to fully re-bind.");
+                if (syncCommands()) {
+                    out.add("re-registered " + n + " command(s) and re-synced the command tree.");
+                } else {
+                    out.add("re-registered " + n + " command(s) — note: the command tree could not be re-synced, so a "
+                            + "command may stay bound to the old version until a full restart; use '/"
+                            + plugin.getName().toLowerCase(Locale.ROOT) + ":<cmd>' meanwhile.");
+                }
             }
         } catch (Throwable t) {
             out.add("note: could not re-register commands (" + t.getClass().getSimpleName()

@@ -241,7 +241,9 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         if (healer != null) {
             healer.close(); // shut down its HttpClient SelectorManager thread (no leak across /reload)
         }
-        if (remediateHook != null) {
+        // On a real stop the staged fixes must still run, so keep the hook; drop it only for a plugin reload
+        // (removing it on "stop" meant staged quarantines/restores never happened on a normal shutdown).
+        if (remediateHook != null && !Bukkit.isStopping()) {
             try {
                 Runtime.getRuntime().removeShutdownHook(remediateHook); // let this dead instance be GC'd
             } catch (IllegalStateException ignored) {
@@ -894,8 +896,8 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                     Whitelist.add(home, args[1]);
                     whitelist = Whitelist.load(home);
                     File jar = resolveJar(args[1]);
-                    if (jar != null) {
-                        vault.trust(jar, Vault.rel(serverRoot, jar));
+                    if (jar != null && vault.trust(jar, Vault.rel(serverRoot, jar))) {
+                        unstage(Vault.rel(serverRoot, jar));
                     }
                     send(sender, msg.get("allow.done", "jar", args[1]));
                 } catch (Exception ex) {
@@ -981,11 +983,20 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
         return out;
     }
 
+    /** A jar the owner just trusted must not be quarantined/reverted by a fix staged before the trust. */
+    private void unstage(String rel) {
+        synchronized (pending) {
+            pending.removeIf(p -> p.rel().equals(rel));
+        }
+    }
+
     private void trust(CommandSender sender, String which) {
         if (which.equalsIgnoreCase("all")) {
             int n = 0;
             for (File jar : Roots.listJars(serverRoot, roots, home)) {
-                if (vault.trust(jar, Vault.rel(serverRoot, jar))) {
+                String rel = Vault.rel(serverRoot, jar);
+                if (vault.trust(jar, rel)) {
+                    unstage(rel);
                     n++;
                 }
             }
@@ -997,8 +1008,12 @@ public final class PluginGuard extends JavaPlugin implements CommandExecutor, Ta
                 send(sender, msg.get("trust.none", "jar", which));
                 return;
             }
-            send(sender, vault.trust(jar, Vault.rel(serverRoot, jar))
-                    ? msg.get("trust.one", "jar", which) : msg.get("trust.fail", "jar", which));
+            String rel = Vault.rel(serverRoot, jar);
+            boolean ok = vault.trust(jar, rel);
+            if (ok) {
+                unstage(rel);
+            }
+            send(sender, ok ? msg.get("trust.one", "jar", which) : msg.get("trust.fail", "jar", which));
         }
     }
 

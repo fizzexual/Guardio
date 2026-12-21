@@ -182,3 +182,13 @@ threat‑feed‑by‑hash, and reload idempotency via `/gtest {signature│heuri
   (deters decompilation / cracking) while keeping the entry points so it still loads. Plain `mvn package` stays
   readable for development. Obfuscation is *deterrence*, not invincibility.
 - **Build:** `mvn package` → readable dev jar; `mvn package -Prelease` → the shippable obfuscated jar.
+
+## Paper 26.3 build
+
+`./build-26.3.sh <paper 26.3 server folder>` (Git Bash, Java 25, no Maven) builds `out/guardio-v1.0.0-mc26.3.jar`
+(api-version 26.3) and `out/GuardioTester-mc26.3.jar` against a local Paper 26.3 install that has run once. These are
+the readable builds; the ProGuard release profile is Maven-only. Fixes made while testing on 26.3 (they apply to 1.21 too):
+- `/guardio reload <plugin>`: the plain command stayed bound to the old, disabled instance; commands are now removed by
+  label and the command tree is re-synced.
+- A normal `stop` dropped the staged quarantine/restore (the shutdown hook was removed in onDisable); it now runs.
+- `/guardio trust` and `/guardio allow` now cancel a fix staged for that jar, so a trusted rebuild is not reverted.
