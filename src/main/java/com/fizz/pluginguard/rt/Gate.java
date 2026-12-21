@@ -53,8 +53,7 @@ public final class Gate {
 
     private static final String RED = (char) 27 + "[1;31m";
     private static final String RESET = (char) 27 + "[0m";
-    private static final Set<String> CODE_EXT = Set.of(".jar", ".zip", ".class", ".dll", ".so", ".dylib", ".jnilib",
-            ".exe", ".bat", ".cmd", ".sh", ".ps1", ".vbs");
+    private static final List<String> EXEC_EXT = List.of(".jar", ".bat", ".cmd", ".sh", ".ps1", ".vbs", ".exe");
     private static final boolean WINDOWS = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
 
     private static volatile Mode mode = Mode.BLOCK;
@@ -188,9 +187,17 @@ public final class Gate {
                 case "loadplugin" -> decide(jar, LOAD_PLUGIN, describe(a));
                 case "guardio-api" -> decide(jar, GUARDIO_CMD, "call into Guardio: " + describe(a));
                 case "forname" -> className(a, jar);
-                case "getmethod" -> member(a, b, jar);
-                case "getctor" -> member(a, "<init>", jar);
+                case "getmethod" -> member(a, b, jar, false);
+                case "getctor" -> member(a, "<init>", jar, false);
+                case "mh-getmethod" -> member(a, b, jar, true);
+                case "mh-getctor" -> member(a, "<init>", jar, true);
                 case "unreflect" -> unreflect(a, jar);
+                case "guardclass" -> guardClass(a, jar);
+                case "chat" -> {
+                    if (a instanceof String s && s.startsWith("/")) {
+                        command(a, jar);
+                    }
+                }
                 default -> { /* unknown kind: nothing to judge */ }
             }
         } catch (SecurityException e) {
@@ -198,6 +205,24 @@ public final class Gate {
         } catch (Throwable t) {
             // a gate bug must never take a plugin down; it is logged and the call goes ahead
             logLine("SEEN", jar, "gate-error", kind + ": " + t, false);
+        }
+    }
+
+    /** The transformer could not rewrite a class of this plugin: it runs ungated. Logged, and sent to the notifier once. */
+    public static void ungated(String jar, String className, Throwable t) {
+        logLine("SEEN", jar, "transform-failed", className + " runs UNGATED: " + t, true);
+        BiConsumer<String, String> l = blockListener;
+        if (l != null && NOTIFIED.add(jar + "|ungated")) {
+            String line = PREFIX + "SEEN " + jar + " transform-failed " + className + " runs UNGATED: " + t;
+            Thread th = new Thread(() -> {
+                try {
+                    l.accept(jar, line);
+                } catch (Throwable ignored) {
+                    // best effort
+                }
+            }, "Guardio-Gate-Notify");
+            th.setDaemon(true);
+            th.start();
         }
     }
 
@@ -396,20 +421,23 @@ public final class Gate {
             return;
         }
         String name = c.getFileName() == null ? "" : c.getFileName().toString().toLowerCase(Locale.ROOT);
-        if (root != null && c.startsWith(root) && name.endsWith(".jar")) {
+        if (root != null && c.startsWith(root) && isExecutableName(name)) {
             decide(jar, JAR_WRITE, verb + " " + c);
             return;
         }
-        if (!verb.equals("delete")) {
-            for (String ext : CODE_EXT) {
-                if (name.endsWith(ext)) {
-                    if (WRITTEN.size() < 20000) {
-                        WRITTEN.add(key(c));
-                    }
-                    break;
-                }
+        if (!verb.equals("delete") && WRITTEN.size() < 50000) {
+            WRITTEN.add(key(c)); // anything this server run wrote must not be loaded back as code
+        }
+    }
+
+    /** Jars (they get loaded) and the scripts that start the server (they get run, with or without the agent). */
+    private static boolean isExecutableName(String lower) {
+        for (String ext : EXEC_EXT) {
+            if (lower.endsWith(ext)) {
+                return true;
             }
         }
+        return false;
     }
 
     private static void zipFs(Object o, String jar) {
@@ -501,10 +529,11 @@ public final class Gate {
     }
 
     /** Class.getMethod / Lookup.findX: block the members whose verdict does not depend on the arguments. */
-    private static void member(Object cls, Object name, String jar) {
+    private static void member(Object cls, Object name, String jar, boolean strict) {
         if (!(cls instanceof Class<?> c) || !(name instanceof String n)) {
             return;
         }
+        guardClass(c, jar);
         String owner = c.getName().replace('.', '/');
         GateRules.Rule r = GateRules.find(owner, n, null);
         if (r == null) {
@@ -521,15 +550,32 @@ public final class Gate {
             case "attach" -> decide(jar, ATTACH, "reflective " + c.getName() + "." + n);
             case "loadplugin" -> decide(jar, LOAD_PLUGIN, "reflective " + c.getName() + "." + n);
             case "guardio-api" -> decide(jar, GUARDIO_CMD, "reflective " + c.getName() + "." + n);
-            default -> { /* judged with the real arguments at invoke time */ }
+            default -> {
+                if (strict) {
+                    // a MethodHandle cannot be inspected when it is finally called, so judge it when it is made
+                    String what = "method handle for " + c.getName() + "." + n + " (arguments cannot be checked)";
+                    switch (r.kind()) {
+                        case "write", "write-opts", "move", "delete", "raf", "zipfs" -> decide(jar, JAR_WRITE, what);
+                        case "cmd", "cmdlabel", "cmdobj", "chat", "disable" -> decide(jar, GUARDIO_CMD, what);
+                        case "netcl" -> decide(jar, NET_CL, what);
+                        default -> { /* nothing sensitive */ }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void guardClass(Object cls, String jar) {
+        if (cls instanceof Class<?> c && c.getName().startsWith("com.fizz.pluginguard.")) {
+            decide(jar, GUARDIO_CMD, "reflection on " + c.getName());
         }
     }
 
     private static void unreflect(Object o, String jar) {
         if (o instanceof Method m) {
-            member(m.getDeclaringClass(), m.getName(), jar);
+            member(m.getDeclaringClass(), m.getName(), jar, true);
         } else if (o instanceof Constructor<?> c) {
-            member(c.getDeclaringClass(), "<init>", jar);
+            member(c.getDeclaringClass(), "<init>", jar, true);
         }
     }
 

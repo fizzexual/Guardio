@@ -1,0 +1,6 @@
+name: GateProbe
+version: '1.0'
+main: com.fizz.gprobe.GateProbe
+api-version: '26.3'
+author: Fizz
+description: Harmless probe for Guardio's runtime gate - tries the actions malware needs and reports whether they were blocked.

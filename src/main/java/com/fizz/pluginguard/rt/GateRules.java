@@ -96,6 +96,7 @@ public final class GateRules {
         r("*", "dispatchCommand", "(" + CS + STR + ")Z", "cmd", "p1", "p0");
         r("*", "dispatch", "(" + CS + STR + ")Z", "cmd", "p1", "p0");
         r("*", "performCommand", "(" + STR + ")Z", "cmd", "p0", "recv");
+        r("*", "chat", "(" + STR + ")V", "chat", "p0", "recv");
         r("*", "execute", "(" + CS + STR + "[Ljava/lang/String;)Z", "cmdlabel", "p1", "");
         r("*", "onCommand", "(" + CS + "Lorg/bukkit/command/Command;" + STR + "[Ljava/lang/String;)Z", "cmdobj", "p1", "p2");
         r("*", "disablePlugin", "(Lorg/bukkit/plugin/Plugin;)V", "disable", "p0", "");
@@ -112,10 +113,20 @@ public final class GateRules {
         for (String n : List.of("getConstructor", "getDeclaredConstructor")) {
             r("java/lang/Class", n, null, "getctor", "recv", "");
         }
-        for (String n : List.of("findVirtual", "findStatic", "findSpecial")) {
-            r("java/lang/invoke/MethodHandles$Lookup", n, null, "getmethod", "p0", "p1");
+        // looking inside Guardio's own classes (fields of the gate, its mode switch) is as bad as calling them
+        for (String n : List.of("getField", "getDeclaredField", "getFields", "getDeclaredFields", "getMethods",
+                "getDeclaredMethods", "getConstructors", "getDeclaredConstructors")) {
+            r("java/lang/Class", n, null, "guardclass", "recv", "");
         }
-        r("java/lang/invoke/MethodHandles$Lookup", "findConstructor", null, "getctor", "p0", "");
+        for (String n : List.of("findVirtual", "findStatic", "findSpecial")) {
+            r("java/lang/invoke/MethodHandles$Lookup", n, null, "mh-getmethod", "p0", "p1");
+        }
+        r("java/lang/invoke/MethodHandles$Lookup", "findConstructor", null, "mh-getctor", "p0", "");
+        for (String n : List.of("findGetter", "findSetter", "findStaticGetter", "findStaticSetter", "findVarHandle",
+                "findStaticVarHandle")) {
+            r("java/lang/invoke/MethodHandles$Lookup", n, null, "guardclass", "p0", "");
+        }
+        r("java/lang/invoke/MethodHandles", "privateLookupIn", null, "guardclass", "p0", "");
         r("java/lang/invoke/MethodHandles$Lookup", "unreflect", null, "unreflect", "p0", "");
         r("java/lang/invoke/MethodHandles$Lookup", "unreflectConstructor", null, "unreflect", "p0", "");
         r("java/lang/reflect/Method", "invoke", null, "minvoke", "", "");

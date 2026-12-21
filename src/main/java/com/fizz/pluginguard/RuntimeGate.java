@@ -64,7 +64,7 @@ final class RuntimeGate {
             String selfSha = own != null && own.isFile() ? Hashing.sha256(own) : null;
             inst.addTransformer(new GateTransformer(serverRoot, selfSha), false);
             System.out.println("[Guardio-Gate] runtime gate active, mode=" + Gate.mode().name().toLowerCase(java.util.Locale.ROOT)
-                    + ", watching jars under " + new File(serverRoot, "plugins") + " (log: guardio/runtime-gate.log)");
+                    + ", watching jars under " + new File(serverRoot, "plugins").getCanonicalPath() + " (log: guardio/runtime-gate.log)");
         } catch (Throwable t) {
             System.out.println("[Guardio-Gate] ERROR behaviour gate not installed: " + t);
         }

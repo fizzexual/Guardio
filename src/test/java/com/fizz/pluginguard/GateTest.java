@@ -52,7 +52,7 @@ public final class GateTest {
             }
             //FILE org/bukkit/entity/Player.java
             package org.bukkit.entity;
-            public interface Player extends org.bukkit.command.CommandSender { boolean performCommand(String c); }
+            public interface Player extends org.bukkit.command.CommandSender { boolean performCommand(String c); void chat(String m); }
             //FILE org/bukkit/Bukkit.java
             package org.bukkit;
             public final class Bukkit {
@@ -131,6 +131,15 @@ public final class GateTest {
                     return inv.invoke(w, null, new Object[]{Path.of(p), new byte[]{1}, new OpenOption[0]}); }
                 public static Object reflNet() throws Exception {
                     return URLClassLoader.class.getConstructor(URL[].class).newInstance((Object) new URL[]{new URL("http://127.0.0.1:9/")}); }
+                public static Object chat(Player p, String m) { p.chat(m); return "ok"; }
+                public static Object introspect() { return com.fizz.pluginguard.Fake.class.getDeclaredMethods(); }
+                public static Object privateLookup() throws Exception { return java.lang.invoke.MethodHandles.privateLookupIn(com.fizz.pluginguard.Fake.class, java.lang.invoke.MethodHandles.lookup()); }
+                public static Object mhWrite() throws Exception {
+                    return java.lang.invoke.MethodHandles.lookup().findConstructor(FileOutputStream.class, java.lang.invoke.MethodType.methodType(void.class, String.class)); }
+                public static Object mhExec() throws Exception {
+                    return java.lang.invoke.MethodHandles.lookup().findVirtual(Runtime.class, "exec", java.lang.invoke.MethodType.methodType(Process.class, String.class)); }
+                public static Object mhHarmless() throws Exception {
+                    return java.lang.invoke.MethodHandles.lookup().findVirtual(String.class, "length", java.lang.invoke.MethodType.methodType(int.class)); }
                 public static Object reflHarmless() throws Exception { return String.class.getMethod("length").invoke("abc"); }
                 public static Object harmless(String dir) throws Exception {
                     Path d = Path.of(dir);
@@ -155,7 +164,7 @@ public final class GateTest {
             }
             """;
 
-    public static void main(String[] a) throws Exception {
+    public static void main(String[] a) throws Throwable {
         Path work = Path.of(a.length > 0 ? a[0] : "build/gatetest").toAbsolutePath();
         deleteTree(work);
         Files.createDirectories(work);
@@ -231,6 +240,13 @@ public final class GateTest {
             blocked(A, "writeStream", "jar-write", "Windows: trailing dot on the jar name", vp + ".");
             blocked(A, "writeStream", "jar-write", "Windows: ::$DATA stream suffix", vp + "::$DATA");
         }
+        try {
+            Path link = work.resolve("link.dat");
+            Files.createSymbolicLink(link, victim);
+            blocked(A, "writeStream", "jar-write", "write through a symlink that points at a plugin jar", link.toString());
+        } catch (IOException | UnsupportedOperationException e) {
+            System.out.println("SKIP symlink test (cannot create symlinks here: " + e + ")");
+        }
         Path tmp = plugins.resolve("tmp.dat");
         Files.writeString(tmp, "x");
         blocked(A, "moveTo", "jar-write", "Files.move(tmp -> plugins/Victim.jar)", tmp.toString(), vp);
@@ -287,6 +303,20 @@ public final class GateTest {
                 "PluginManager.loadPlugin(File)");
         expectBlocked(() -> A.getMethod("callGuardio").invoke(null), "guardio-command", "direct call into com.fizz.pluginguard.*");
 
+        expectBlocked(() -> A.getMethod("chat", playerC, String.class).invoke(null, player, "/guardio trust all"), "guardio-command",
+                "Player.chat(\"/guardio trust all\")");
+        check("ok".equals(A.getMethod("chat", playerC, String.class).invoke(null, player, "hello everyone")), "ordinary chat passes");
+        check("ok".equals(A.getMethod("chat", playerC, String.class).invoke(null, player, "/spawn")), "ordinary /command via chat passes");
+        expectBlocked(() -> A.getMethod("introspect").invoke(null), "guardio-command", "Class.getDeclaredMethods() on a Guardio class (the gate's own switch)");
+        expectBlocked(() -> A.getMethod("privateLookup").invoke(null), "guardio-command", "MethodHandles.privateLookupIn(Guardio class)");
+        expectBlocked(() -> A.getMethod("mhWrite").invoke(null), "jar-write", "MethodHandle for new FileOutputStream(String) (cannot be checked later)");
+        expectBlocked(() -> A.getMethod("mhExec").invoke(null), "exec", "MethodHandle for Runtime.exec");
+        check(Integer.valueOf(3).equals(((java.lang.invoke.MethodHandle) A.getMethod("mhHarmless").invoke(null)).invoke("abc")),
+                "MethodHandle for String.length passes");
+        blocked(A, "writeStream", "jar-write", "write a launch script under the server folder", server.resolve("start.bat").toString());
+        blocked(A, "writeStream", "jar-write", "write start.sh", server.resolve("start.sh").toString());
+        check("ok".equals(A.getMethod("writeStream", String.class).invoke(null, server.resolve("notes.txt").toString())), "writing notes.txt passes");
+
         // --- code from the network / bytes / native
         blocked(A, "netLoader", "network-classloader", "new URLClassLoader(http url)");
         blocked(A, "netLoaderNew", "network-classloader", "URLClassLoader.newInstance(https url)");
@@ -306,6 +336,10 @@ public final class GateTest {
         A.getMethod("writeStream", String.class).invoke(null, dropped.toString()); // outside the server root: not a jar-write
         expectBlocked(() -> A.getMethod("fileLoader", String.class).invoke(null, dropped.toString()), "dropped-code-load",
                 "URLClassLoader on a jar this plugin just wrote");
+        Path droppedDat = dropDir.resolve("payload.dat");
+        A.getMethod("writeStream", String.class).invoke(null, droppedDat.toString());
+        expectBlocked(() -> A.getMethod("fileLoader", String.class).invoke(null, droppedDat.toString()), "dropped-code-load",
+                "URLClassLoader on a jar the plugin wrote under a harmless name (payload.dat)");
         Path droppedLib = dropDir.resolve("evil.dll");
         A.getMethod("writeStream", String.class).invoke(null, droppedLib.toString());
         expectBlocked(() -> A.getMethod("loadLib", String.class).invoke(null, droppedLib.toString()), "dropped-code-load",
@@ -364,6 +398,39 @@ public final class GateTest {
         op.waitFor();
         check(true, "mode off: exec runs");
         Gate.configure(server.toFile(), "block", "", List.of("guard"));
+
+        // --- a class the rewriter cannot handle is reported, and an old-format class still gets gated
+        Path oldDir = work.resolve("old");
+        compile("//FILE fx/Old.java\npackage fx;\npublic class Old { public static Object go() throws Exception { return Runtime.getRuntime().exec(\"x\"); } }\n", oldDir, null);
+        byte[] oldBytes = Files.readAllBytes(oldDir.resolve("fx").resolve("Old.class"));
+        oldBytes[6] = 0;
+        oldBytes[7] = 49; // class file version 49 (Java 5): no stack maps, old verifier
+        byte[] oldOut = tf.transform(api, "fx/Old", null, pd(evil), oldBytes);
+        check(oldOut != null, "a version-49 class from a plugin is rewritten");
+        if (oldOut != null) {
+            ClassLoader ol = new ClassLoader(api) {
+                Class<?> def() {
+                    return defineClass("fx.Old", oldOut, 0, oldOut.length);
+                }
+            };
+            Method def = ol.getClass().getDeclaredMethod("def");
+            def.setAccessible(true);
+            Class<?> oc = (Class<?>) def.invoke(ol);
+            expectBlocked(() -> oc.getMethod("go").invoke(null), "exec", "exec from a version-49 class");
+        }
+        List<String> ungated = new ArrayList<>();
+        Gate.setBlockListener((j, line) -> {
+            synchronized (ungated) {
+                ungated.add(j + " | " + line);
+            }
+        });
+        tf.transform(api, "x/Z", null, pd(evil), new byte[]{1, 2, 3, 4});
+        Thread.sleep(300);
+        synchronized (ungated) {
+            check(ungated.size() == 1 && ungated.get(0).contains("UNGATED"), "a class that cannot be rewritten is reported as UNGATED to the notifier: " + ungated);
+        }
+        check(Gate.lastLine().contains("transform-failed x/Z"), "...and logged: " + Gate.lastLine());
+        Gate.setBlockListener(null);
 
         // --- log file and listener
         String log = Files.readString(server.resolve("guardio").resolve("runtime-gate.log"));

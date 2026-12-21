@@ -83,7 +83,9 @@ public final class GateTransformer implements ClassFileTransformer {
             }
             return rewrite(loader, className, bytes, jar);
         } catch (Throwable t) {
-            System.out.println(Gate.PREFIX + "ERROR " + jar + " transform " + className + " left unmodified: " + t);
+            if (jar != null) {
+                Gate.ungated(jar, className, t);
+            }
             return null;
         } finally {
             busy.remove();
