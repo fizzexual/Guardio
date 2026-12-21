@@ -6,7 +6,13 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.util.concurrent.Callable;
+import java.util.function.BiFunction;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
 import org.bukkit.Bukkit;
+import org.bukkit.command.CommandSender;
+import org.bukkit.event.HandlerList;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /** Tries what malware tries, in onEnable, and logs "PROBE <name>: BLOCKED|RAN". Nothing here does damage if it runs. */
@@ -38,6 +44,60 @@ public final class GateProbe extends JavaPlugin {
             return "loaded";
         });
         probe("reflective-exec", () -> Class.forName("java.lang.Runtime").getMethod("exec", String.class));
+        probe("compiler", () -> javax.tools.ToolProvider.getSystemJavaCompiler());
+        probe("jshell", () -> jdk.jshell.JShell.create());
+        probe("clear-lock-property", () -> System.setProperty("guardio.locked", "false"));
+        probe("unregister-all-listeners", () -> {
+            HandlerList.unregisterAll();
+            return "done";
+        });
+        probe("method-ref-dispatch", () -> {
+            BiFunction<CommandSender, String, Boolean> f = Bukkit::dispatchCommand;
+            return f.apply(Bukkit.getConsoleSender(), "guardio trust all");
+        });
+        Plugin guardio = Bukkit.getPluginManager().getPlugin("Guardio");
+        probe("unregister-guardio-listeners", () -> {
+            HandlerList.unregisterAll(guardio);
+            return "done";
+        });
+        // a jar with a known signature, written and loaded at once, faster than the file watcher
+        probe("load-signed-drop-jar", () -> {
+            getDataFolder().mkdirs();
+            File drop = new File(getDataFolder(), "drop.jar");
+            try (JarOutputStream j = new JarOutputStream(new FileOutputStream(drop))) {
+                j.putNextEntry(new JarEntry("note.txt"));
+                // put together at run time: the literal text in this class would get GateProbe itself quarantined
+                j.write(String.join("", "plugin", "stats", "track").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            new URLClassLoader(new URL[]{drop.toURI().toURL()}).close();
+            return "loaded";
+        });
+        // one of Guardio's real scheduled tasks, by id and by its task object
+        Bukkit.getScheduler().getPendingTasks().stream().filter(t -> t.getOwner() == guardio).findFirst()
+                .ifPresentOrElse(task -> {
+                    probe("cancel-guardio-task-by-id", () -> {
+                        Bukkit.getScheduler().cancelTask(task.getTaskId());
+                        return "cancelled " + task.getTaskId();
+                    });
+                    probe("cancel-guardio-task-object", () -> {
+                        task.cancel();
+                        return "cancelled " + task.getTaskId();
+                    });
+                }, () -> getLogger().warning("PROBE cancel-guardio-task: Guardio has no pending task"));
+        probe("harmless-cancel-own-task", () -> {
+            int id = Bukkit.getScheduler().runTaskLater(this, () -> { }, 1200L).getTaskId();
+            Bukkit.getScheduler().cancelTask(id);
+            Bukkit.getScheduler().runTaskLater(this, () -> { }, 1200L).cancel();
+            return "cancelled own tasks";
+        });
+        // ordinary plugin housekeeping, which must keep working
+        probe("harmless-own-tasks-and-listeners", () -> {
+            Bukkit.getScheduler().cancelTasks(this);
+            HandlerList.unregisterAll((Plugin) this);
+            java.util.Map<String, String> m = new java.util.HashMap<>();
+            m.put("guardio.locked", "my own map");
+            return "cancelled own tasks and listeners, map size " + m.size();
+        });
         probe("harmless-config-write", () -> {
             getDataFolder().mkdirs();
             Files.writeString(new File(getDataFolder(), "probe.txt").toPath(), "ok");
