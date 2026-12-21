@@ -133,6 +133,27 @@ form in the interim, or restart to fully re‑bind. Listeners/tasks/services/cha
 
 ---
 
+## 7a. Response: act at once, never fail open
+
+- **While the server runs** (`response.on-infection`): `disable` (default) disables the loaded plugin that runs an
+  infected jar right away - listeners, tasks, services, channels and commands are force-cleared and its threads
+  interrupted - alerts the console, ops and Discord, and leaves the jar staged for quarantine at shutdown.
+  `shutdown` does the same and then stops the server; `report` only logs and alerts. A hit in Paper's own
+  `libraries/` is reported, never moved (Paper re-verifies those files).
+- **Pre-load agent is fail-closed per jar**: a jar that cannot be scanned (corrupt, unreadable, out of memory,
+  any error) is moved to `guardio/quarantine` - or replaced by its vault copy - instead of being loaded. If the whole
+  pass crashes the agent stops the server (`fail-closed=true` in `guardio/guardio.properties`, the default).
+- **Rule changes re-scan everything**: each layer stores a fingerprint of its active rules plus the hashes it found
+  clean in `guardio/sigset-<layer>.txt`. When a built-in signature, the config or the engine changes, every jar
+  (vault-trusted ones too) and every vault copy is scanned again; an infected vault copy is moved to
+  `guardio/quarantine-vault/` and is never restored.
+- **Coverage**: `plugins/` (with `update/` and `.paper-remapped/`), `libraries/`, `cache/` and `versions/` are always
+  guarded, whatever `scanning.roots` lists. Libraries, cache, versions and remapped jars get signature + threat-feed
+  checks only (no heuristics, no vault copy).
+- **Honeypot** canaries deploy once; later boots only re-create missing ones and report what was tripped meanwhile.
+- Limits: Java cannot kill a thread that ignores interrupt or undo what a plugin did before it was disabled - use
+  `on-infection: shutdown` if that is not acceptable.
+
 ## 8. Deployment
 
 Place `guardio-v1.0.0.jar` in the server root; the real server jar in root or `guardio/serverjar/`.

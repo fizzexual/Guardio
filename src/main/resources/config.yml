@@ -22,9 +22,13 @@ general:
 
 scanning:
   # Folders (relative to the server root) scanned recursively. The server jar is always guarded.
+  # plugins (incl. plugins/update and plugins/.paper-remapped), libraries (Paper's own: reported, never moved),
+  # cache (patched jars) and versions (server jars) are ALWAYS guarded, even if you remove them from this list.
   roots:
     - "plugins"
     - "libraries"
+    - "cache"
+    - "versions"
   # Report-only behavioural analysis (flags backdoor patterns; never auto-quarantines).
   heuristics: true
   # Report-only cracked/nulled-plugin detection (the #1 infection vector). Never auto-quarantines.
@@ -41,8 +45,13 @@ response:
   auto-restore: true
   # Map new clean jars into the vault baseline automatically.
   auto-map: true
-  # Stop the server if infection is found at boot (off by default).
-  shutdown-on-infection: false
+  # What to do the moment an infected jar is found WHILE THE SERVER RUNS:
+  #   disable  = disable the plugin that runs it right now (listeners, tasks, commands removed; its threads
+  #              interrupted), alert, and quarantine the jar at shutdown. (default)
+  #   shutdown = disable it, alert, then stop the server.
+  #   report   = log + alert only, leave it running.
+  # (Older configs: shutdown-on-infection: true still means "shutdown".)
+  on-infection: disable
   # Allowlist-only: refuse (quarantine) any NEW plugin that isn't already trusted/whitelisted. Strict mode.
   allowlist-only: false
   # DEVELOPER MODE — plugins you compile + rebuild yourself. Set in guardio/guardio.properties as

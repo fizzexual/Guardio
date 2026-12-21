@@ -160,7 +160,7 @@ final class Heuristics {
 
     private static String read(ZipFile zip, ZipEntry e) {
         try (InputStream in = zip.getInputStream(e)) {
-            return new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
+            return new String(in.readNBytes(4 << 20), StandardCharsets.ISO_8859_1); // capped: a zip bomb must not exhaust the heap
         } catch (Exception ex) {
             return null;
         }

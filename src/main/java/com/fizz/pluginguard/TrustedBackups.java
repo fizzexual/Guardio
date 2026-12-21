@@ -51,7 +51,7 @@ final class TrustedBackups {
                 return null;
             }
             try (InputStream in = zip.getInputStream(e)) {
-                String body = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                String body = new String(in.readNBytes(1 << 20), StandardCharsets.UTF_8); // capped
                 for (String line : body.split("\n")) {
                     String s = line.trim();
                     if (s.startsWith("name:")) {

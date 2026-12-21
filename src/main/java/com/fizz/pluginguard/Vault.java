@@ -266,6 +266,31 @@ final class Vault {
         return hashes.size();
     }
 
+    /** Snapshot of every relative path in the vault. */
+    java.util.List<String> rels() {
+        return new java.util.ArrayList<>(hashes.keySet());
+    }
+
+    /** Moves a vault copy out of the baseline (into {@code dest}) and forgets its hash. */
+    synchronized boolean evict(String rel, File dest) {
+        try {
+            File p = dest.getParentFile();
+            if (p != null) {
+                p.mkdirs();
+            }
+            Files.move(file(rel).toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            hashes.remove(rel);
+            broken.remove(rel);
+            if (entries.remove(rel) != null && key != null && !writeManifest()) {
+                StateLog.red("vault: evicted " + rel + " but could not re-sign the manifest");
+            }
+            return true;
+        } catch (IOException ex) {
+            return false;
+        }
+    }
+
+
     Mode mode() {
         return mode;
     }
