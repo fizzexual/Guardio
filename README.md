@@ -64,7 +64,7 @@ with child‑classloader hosting and are therefore forked, with host `-Xmx`/GC f
 | L1 | **Integrity** | SHA‑256 of each artifact vs the path‑keyed trust‑store baseline | deterministic | O(bytes), hash‑cached |
 | L2 | **Signature (IOC)** | ZIP entry‑name fragments + ISO‑8859‑1 content‑byte scan of `.class` members (≤3 MiB/class, ≤10 reasons) | malware‑specific only | O(entries) |
 | L3 | **Signed rule pack** | whole‑jar SHA‑256/SHA‑1 membership test against the cached, Ed25519‑signed rule pack (also feeds the L2 entry/file/content rules; see "Signed rule packs") | **authoritative — overrides trust** | O(1) |
-| L4 | **Heuristic (report‑only)** | constant‑pool token analysis: `MethodHandles.defineClass` ∧ `{URLClassLoader│URL.openStream}` ∧ `{Runtime.exec│ProcessBuilder}`; emits on ≥2 categories or the define‑class∧remote‑fetch dyad | advisory — **never auto‑quarantines** | O(bytes), plugins‑scope only |
+| L4 | **Heuristic (report‑only)** | constant‑pool analysis of what each class really calls: a web fetch in, or directly linked to, code that runs OS commands or defines classes; a `URLClassLoader` opened on a web address; two or more of {runs commands, defines classes, loads extra jars, bundles native code}. The report names the classes. A web fetch alone (update checks, bStats) is not reported, and a dropper that splits fetching and running over packages that never refer to each other is not either: the runtime gate still blocks the command itself | advisory — **never auto‑quarantines** | O(bytes), plugins‑scope only |
 
 L2 signatures are deliberately constrained to strings/paths **absent from legitimate libraries** (verified
 against a 118‑artifact Paper dependency set with a 0‑false‑positive result) to eliminate collateral

@@ -11,6 +11,11 @@ if [ "${1:-}" = "--java" ]; then JAVA="${2:?--java needs a path}"; shift 2; fi
 PAPER="${1:?usage: ./run-tests.sh [--java <java executable>] <paper server folder> [clean jars...]}"
 shift
 win() { cygpath -m "$1" 2>/dev/null || echo "$1"; }
+CLEAN=()
+for j in "$@"; do
+  [ -e "$j" ] || { echo "no such clean jar or folder: $j" >&2; exit 100; }
+  CLEAN+=("$(win "$j")") # Java on Windows cannot open a /d/... path and would check nothing
+done
 SEP=';'; case "$(uname -s)" in Linux*|Darwin*) SEP=':';; esac
 VER=$(sed -n "/<artifactId>pluginguard<\/artifactId>/{n;s#.*<version>\(.*\)</version>.*#\1#p}" pom.xml | tr -d '\r')
 # the classes as a folder, not the jar: run from a jar, Guardio's self-integrity check would judge the test runs
@@ -33,7 +38,7 @@ echo "Tests on Java $FEATURE against $JAR, server API from $PAPER"
 for t in $(cd "$CLASSES" && find . -name '*Test.class' | sed 's#^\./##; s#\.class$##; s#/#.#g' | sort); do
   echo "== $t"
   mkdir -p "$WORK/$t"
-  "$JAVA" -Dguardio.test.javac="$JAVAC" -cp "$CLASSES$SEP$JAR$CP" "$t" "$WORK/$t" "$(win "$PAPER/libraries")" "$@"
+  "$JAVA" -Dguardio.test.javac="$JAVAC" -cp "$CLASSES$SEP$JAR$CP" "$t" "$WORK/$t" "$(win "$PAPER/libraries")" ${CLEAN[@]+"${CLEAN[@]}"}
   rc=$?
   [ $rc -ne 0 ] && { echo "!! $t exit $rc"; failed=$((failed+1)); }
 done

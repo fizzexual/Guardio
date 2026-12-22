@@ -53,7 +53,7 @@ final class JarScanner {
 
     /** Bump when the scanning LOGIC changes (not only the rules) so every jar is re-scanned once. */
     /** Bump when the scanning OR the heuristics logic changes: a new value makes every layer re-check trusted jars. */
-    static final int ENGINE_REV = 3;
+    static final int ENGINE_REV = 4;
 
     /** SHA-256 over the sorted active rules (entry paths, drop-file names, content needles) plus
      *  {@link #ENGINE_REV}. Changes whenever a rule is added or removed, built-in or from config. */
