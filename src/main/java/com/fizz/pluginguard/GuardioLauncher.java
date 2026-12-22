@@ -115,11 +115,26 @@ public final class GuardioLauncher {
         System.exit(launchLoop(serverRoot, guardFolder, cfg, args));
     }
 
+    /** True if guardio.properties already names a server jar and that file is there. */
+    private static boolean configuredInPlace(File serverRoot, File guardFolder) {
+        Properties p = new Properties();
+        try (InputStream in = Files.newInputStream(guardFolder.toPath().resolve("guardio.properties"))) {
+            p.load(in);
+        } catch (IOException | IllegalArgumentException ex) {
+            return false; // no readable config yet
+        }
+        String named = p.getProperty("server-jar", "").trim();
+        return !named.isEmpty() && new File(serverRoot, named).isFile();
+    }
+
     /** Moves a server-looking jar from the root into guardio/serverjar/ if that folder has none yet. */
     private static void migrateServerJar(File serverRoot, File serverJarDir, File selfJar) {
         File[] already = serverJarDir.listFiles((d, n) -> n.toLowerCase(Locale.ROOT).endsWith(".jar"));
         if (already != null && already.length > 0) {
             return; // server jar already in place
+        }
+        if (configuredInPlace(serverRoot, serverJarDir.getParentFile())) {
+            return; // guardio.properties names this jar where it is: moving it would leave that setting pointing at nothing
         }
         String self = selfJar == null ? "" : selfJar.getName().toLowerCase(Locale.ROOT);
         File[] rootJars = serverRoot.listFiles((d, n) -> n.toLowerCase(Locale.ROOT).endsWith(".jar"));
